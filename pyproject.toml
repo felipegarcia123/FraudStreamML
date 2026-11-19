@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "Sprint 01 foundation for reproducible PaySim data handling."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-dependencies = ["pandera[pandas]>=0.36"]
+dependencies = [
+    "pandera[pandas]>=0.36",
+    "psycopg[binary]>=3.2,<4",
+]
 
 [dependency-groups]
 dev = [
@@ -30,3 +33,4 @@ select = ["B", "E", "F", "I", "UP"]
 testpaths = ["tests"]
 addopts = "-ra"
 pythonpath = ["src"]
+markers = ["integration: requires a local PostgreSQL database"]

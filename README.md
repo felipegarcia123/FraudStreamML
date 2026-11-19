@@ -6,7 +6,7 @@ entrenamiento de modelos.
 
 ## Requisitos
 
-- Python 3.14, fijado para este workspace en `.python-version` (el proyecto acepta Python 3.12–3.14).
+- Python 3.12, fijado para este workspace en `.python-version` y `pyproject.toml`.
 - [uv](https://docs.astral.sh/uv/).
 
 ## Preparar el entorno
@@ -46,6 +46,60 @@ valores vacíos. `isFraud` y `isFlaggedFraud` pertenecen al contrato de origen, 
 El contrato inicial de inferencia permite solo `step`, `type` y `amount`; excluye la etiqueta,
 la señal de política, balances e identificadores.
 
+## PostgreSQL Data Warehouse
+
+La Etapa 3 define un almacén local PostgreSQL 17 con migraciones SQL versionadas y un ejecutor
+sencillo basado en Psycopg 3. No se cargan transacciones en esta etapa.
+
+### Iniciar y verificar PostgreSQL
+
+```bash
+cp .env.example .env
+docker compose up -d --wait postgres
+docker compose ps
+
+set -a
+source .env
+set +a
+docker compose exec postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+```
+
+`.env.example` contiene credenciales ficticias solo para desarrollo local. `.env` está excluido de
+Git. No reutilices esos valores fuera de una base de datos local desechable.
+
+### Aplicar y verificar migraciones
+
+```bash
+set -a
+source .env
+set +a
+uv run python scripts/migrate_db.py
+uv run pytest
+```
+
+El ejecutor crea `schema_migrations`, serializa ejecuciones concurrentes y registra el SHA-256 de
+cada archivo SQL. Repetirlo omite versiones ya aplicadas; si cambia el contenido de una migración
+aplicada, falla y requiere crear una migración nueva.
+
+Las pruebas marcadas `integration` usan un esquema temporal dentro de la base indicada por
+`FRAUDSTREAM_TEST_DATABASE_URL`; si esa variable no está definida, se omiten.
+
+Las tablas `transactions`, `transaction_labels` y `transaction_policy_signals` mantienen separados
+atributos, etiquetas y señal de política. `inference_features_v1` expone únicamente `step`, `type`
+y `amount`. Las columnas de balances y nombres se conservan como atributos de origen, pero quedan
+fuera de esa vista. La clave de un registro es `(source_sha256, source_record_number)`: el número
+es el ordinal 1-based del registro CSV después del encabezado, no un ID empresarial global.
+
+`step` sigue siendo la hora simulada de PaySim. `ingested_at`, `registered_at` y los tiempos de
+registro reflejan el reloj de la base de datos. `label_available_at` y `signal_observed_at` son
+nulos mientras no exista un tiempo observado; no se calculan a partir de `step`.
+
+Para detener PostgreSQL sin borrar los datos persistidos:
+
+```bash
+docker compose down
+```
+
 ## Dataset local
 
 El CSV original se encuentra en `data/PS_20174392719_1491204439457_log.csv`. Se conserva en su
@@ -78,5 +132,5 @@ operativa de etiquetas.
 
 ## Alcance actual
 
-Esta etapa solo inicializa la estructura Python, `uv`, Ruff, Pytest, Git y esta documentación. Los
-contratos, las migraciones, la ingesta y los snapshots se implementarán en etapas posteriores.
+La Etapa 3 deja preparado el esquema PostgreSQL, las migraciones, la configuración local y las
+pruebas de integración. No implementa la carga de los 6,36 millones de registros ni entrenamiento.
