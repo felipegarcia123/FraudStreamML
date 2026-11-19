@@ -23,6 +23,29 @@ uv run ruff format --check .
 uv run pytest
 ```
 
+## Perfilado y contratos de datos
+
+El perfilador valida cada bloque con Pandera y produce un JSON determinista con conteos, faltantes,
+clases, tipos de transacción, estadísticas de `amount`, cobertura de `step` y conteos de fraude por
+step. Procesa 100.000 filas por bloque por defecto; el CSV original no se reescribe.
+
+```bash
+uv run python scripts/profile_dataset.py
+```
+
+El reporte se escribe en `reports/paysim_profile.json`. Para cambiar el tamaño de bloque o la ruta:
+
+```bash
+uv run python scripts/profile_dataset.py data/PS_20174392719_1491204439457_log.csv \
+  --chunksize 50000 --output reports/paysim_profile.json
+```
+
+El contrato del origen exige las 11 columnas originales en orden, valida tipos, categorías de
+transacción, etiquetas binarias, step positivo, montos y balances no negativos, y ausencia de
+valores vacíos. `isFraud` y `isFlaggedFraud` pertenecen al contrato de origen, no al de features.
+El contrato inicial de inferencia permite solo `step`, `type` y `amount`; excluye la etiqueta,
+la señal de política, balances e identificadores.
+
 ## Dataset local
 
 El CSV original se encuentra en `data/PS_20174392719_1491204439457_log.csv`. Se conserva en su
