@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Local environments and tool caches
+.venv/
+.pytest_cache/
+.ruff_cache/
+.uv/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Local datasets and generated data artifacts
+/data/*
+!/data/README.md
+
+# OS metadata
+.DS_Store
