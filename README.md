@@ -100,6 +100,33 @@ Para detener PostgreSQL sin borrar los datos persistidos:
 docker compose down
 ```
 
+## Snapshots versionados
+
+Los snapshots son materializados y autocontenidos: cada directorio contiene `data.csv.gz`,
+`manifest.json` y `manifest.json.sha256`. El CSV original permanece en su ruta. El snapshot ID es
+el SHA-256 de sus bytes originales; el manifiesto también registra el hash del artefacto comprimido,
+su tamaño, la versión del contrato, el conteo de filas y el rango `step`. La compresión se realiza
+por bloques y el artefacto se valida con Pandera antes de publicarlo.
+
+Crear o verificar el mismo snapshot no sobrescribe los archivos existentes: una repetición valida y
+reutiliza el directorio; si detecta alteraciones, falla. La publicación usa un directorio temporal y
+un rename atómico. El artefacto gzip es una copia durable independiente del CSV original, con coste
+de almacenamiento adicional comprimido. La estructura de directorios y las rutas relativas del
+manifiesto permiten trasladar el snapshot a un prefijo de almacenamiento remoto en el futuro; no se
+configura almacenamiento remoto en esta etapa.
+
+```bash
+uv run python scripts/create_snapshot.py \
+  data/PS_20174392719_1491204439457_log.csv \
+  --snapshot-dir data/snapshots
+
+uv run python scripts/verify_snapshot.py data/snapshots/<snapshot_id>
+```
+
+El hash se calcula en streaming, se vuelve a comprobar mientras se comprime y se valida el artefacto
+materializado por bloques. Esto evita cargar el dataset completo, a costa de leer el original dos
+veces durante una creación nueva. Todos los artefactos bajo `data/` permanecen excluidos de Git.
+
 ## Dataset local
 
 El CSV original se encuentra en `data/PS_20174392719_1491204439457_log.csv`. Se conserva en su
@@ -132,5 +159,5 @@ operativa de etiquetas.
 
 ## Alcance actual
 
-La Etapa 3 deja preparado el esquema PostgreSQL, las migraciones, la configuración local y las
-pruebas de integración. No implementa la carga de los 6,36 millones de registros ni entrenamiento.
+La Etapa 4 permite crear y verificar snapshots reproducibles. No implementa ingesta a PostgreSQL,
+carga de transacciones, almacenamiento remoto ni entrenamiento.

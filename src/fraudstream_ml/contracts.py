@@ -18,6 +18,7 @@ SOURCE_COLUMNS = (
     "isFraud",
     "isFlaggedFraud",
 )
+SOURCE_SCHEMA_VERSION = "paysim_source_v1"
 
 TRANSACTION_TYPES = ("PAYMENT", "TRANSFER", "CASH_OUT", "DEBIT", "CASH_IN")
 BALANCE_COLUMNS = (
@@ -55,7 +56,7 @@ SOURCE_DATASET_SCHEMA = pa.DataFrameSchema(
     strict=True,
     ordered=True,
     unique_column_names=True,
-    name="paysim_source_v1",
+    name=SOURCE_SCHEMA_VERSION,
 )
 
 INFERENCE_FEATURE_SCHEMA = pa.DataFrameSchema(
