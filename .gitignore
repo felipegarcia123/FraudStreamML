@@ -22,3 +22,9 @@ dist/
 
 # OS metadata
 .DS_Store
+
+# Generated profiling reports
+/reports/
+
+# Generated profiling reports
+/reports/
