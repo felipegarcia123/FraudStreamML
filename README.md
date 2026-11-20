@@ -48,8 +48,9 @@ la señal de política, balances e identificadores.
 
 ## PostgreSQL Data Warehouse
 
-La Etapa 3 define un almacén local PostgreSQL 17 con migraciones SQL versionadas y un ejecutor
-sencillo basado en Psycopg 3. No se cargan transacciones en esta etapa.
+El almacén local PostgreSQL 17 usa migraciones SQL versionadas y un ejecutor sencillo basado en
+Psycopg 3. La migración V002 agrega el registro de intentos de ingesta; ambas migraciones son
+repetibles y no eliminan datos existentes.
 
 ### Iniciar y verificar PostgreSQL
 
@@ -157,7 +158,84 @@ del entrenamiento y de los ajustes; los límites se confirmarán tras revisar su
 de experimentar. Estas cifras son conteos observados, no una afirmación de fechas o disponibilidad
 operativa de etiquetas.
 
+## Ingesta de snapshots
+
+La ingesta usa únicamente el artefacto materializado `data.csv.gz`; primero verifica hashes y
+metadatos del snapshot, luego procesa bloques Pandera validados. Cada bloque se carga mediante
+PostgreSQL `COPY` a una tabla temporal y se mueve, dentro de una transacción, a `transactions`,
+`transaction_labels` y `transaction_policy_signals`. No crea archivos intermedios persistentes.
+La identidad continúa siendo `(source_sha256, source_record_number)`, el ordinal 1-based dentro del
+CSV asociado al hash, no un ID empresarial global.
+
+Los conflictos con una identidad existente se comparan campo a campo: un reintento idéntico inserta
+cero duplicados; si los datos difieren, el bloque se revierte y el intento queda marcado como
+fallido. Cada bloque confirmado es durable. Tras una interrupción se puede reejecutar el comando:
+las filas ya cargadas se validan y omiten, y los bloques restantes continúan. Los conteos de
+transacciones, etiquetas y señal de política se registran por intento en `snapshot_ingestion_runs`.
+Las disponibilidades de etiqueta y observación de política quedan nulas; no se derivan de `step`.
+
+Antes de ejecutar, inicia PostgreSQL y aplica la migración V002:
+
+```bash
+docker compose up -d --wait postgres
+set -a
+source .env
+set +a
+uv run python scripts/migrate_db.py
+```
+
+Primero ejecuta una ingesta limitada, por ejemplo 1.000 filas:
+
+```bash
+uv run python scripts/ingest_dataset.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --max-rows 1000 --chunksize 1000
+```
+
+La salida JSON incluye el `run_id`, estado, filas leídas, filas insertadas y duración. Repetir este
+comando es seguro. Las pruebas de integración usan una base descartable indicada por
+`FRAUDSTREAM_TEST_DATABASE_URL` y crean un esquema aislado:
+
+```bash
+FRAUDSTREAM_TEST_DATABASE_URL="$DATABASE_URL" uv run pytest -m integration
+```
+
+Verifica conteos y métricas con SQL:
+
+```sql
+SELECT r.run_id, r.source_sha256, r.status, r.expected_row_count, r.rows_read,
+       r.transaction_rows_inserted, r.label_rows_inserted,
+       r.policy_rows_inserted, r.started_at, r.finished_at
+FROM snapshot_ingestion_runs AS r
+ORDER BY r.run_id DESC;
+
+SELECT 'transactions' AS table_name, count(*) AS row_count
+FROM transactions WHERE source_sha256 = '16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b'
+UNION ALL
+SELECT 'transaction_labels', count(*) FROM transaction_labels
+WHERE source_sha256 = '16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b'
+UNION ALL
+SELECT 'transaction_policy_signals', count(*) FROM transaction_policy_signals
+WHERE source_sha256 = '16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b';
+
+SELECT pg_size_pretty(pg_database_size(current_database())) AS database_size;
+```
+
+La carga completa requiere una orden explícita con `--all`; no se ejecuta automáticamente:
+
+```bash
+uv run python scripts/ingest_dataset.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --all --chunksize 10000
+```
+
+Antes de autorizarla, comprueba espacio libre con `df -h .` y el tamaño ocupado por la base con la
+consulta anterior. Los bloques se confirman por separado para limitar memoria y permitir reintentos;
+por ello, una interrupción deja bloques previos confirmados, pero nunca una mitad de bloque. El
+tiempo total y el crecimiento del volumen dependen del equipo, índices y configuración PostgreSQL;
+se deben medir en el entorno local tras la prueba pequeña.
+
 ## Alcance actual
 
-La Etapa 4 permite crear y verificar snapshots reproducibles. No implementa ingesta a PostgreSQL,
-carga de transacciones, almacenamiento remoto ni entrenamiento.
+El Sprint 01 implementa contratos, perfilado, snapshots materializados, esquema PostgreSQL e ingesta
+reanudable por bloques. No incluye almacenamiento remoto ni entrenamiento de modelos.
