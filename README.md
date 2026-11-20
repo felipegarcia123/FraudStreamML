@@ -235,7 +235,58 @@ por ello, una interrupción deja bloques previos confirmados, pero nunca una mit
 tiempo total y el crecimiento del volumen dependen del equipo, índices y configuración PostgreSQL;
 se deben medir en el entorno local tras la prueba pequeña.
 
+## Validación integral de datos
+
+`scripts/validate_dataset.py` verifica el snapshot completo en bloques y, si se proporciona una
+conexión, contrasta en una transacción PostgreSQL de solo lectura el prefijo ya importado. El
+reporte JSON se guarda por defecto en `reports/end_to_end_validation.json`, ruta excluida de Git.
+Incluye hashes, filas escaneadas, clases y tipos por partición, y distingue los conteos del snapshot
+completo de la cobertura parcial de PostgreSQL. No ingiere datos.
+
+Genera primero el reporte del snapshot completo sin abrir una conexión PostgreSQL:
+
+```bash
+uv run python scripts/validate_dataset.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --snapshot-only
+```
+
+Para completar la comparación de PostgreSQL, el comando requiere una conexión `DATABASE_URL` y
+lee solamente los registros existentes para ese hash. No ejecuta migraciones ni escrituras:
+
+```bash
+set -a
+source .env
+set +a
+uv run python scripts/validate_dataset.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --database-url "$DATABASE_URL"
+```
+
+La comparación procesa el snapshot por bloques y coteja identidad, atributos, etiquetas y señal de
+política con las filas cargadas. También verifica registro del snapshot, prefijos de ordinales sin
+duplicados, cobertura de etiquetas y señales, migraciones aplicadas y columnas de
+`inference_features_v1`. La vista debe exponer exactamente `step`, `type` y `amount`. Las
+transacciones de auditoría usan `REPEATABLE READ, READ ONLY`. El reporte incluye la historia de
+intentos de ingesta para distinguir carga parcial, completa y fallida.
+
+Los cortes provisionales `train` (steps 1–520), `validation` (521–631) y `test` (632–743) son
+horas ordinales simuladas, no fechas. El orden temporal evita mezclar pasos futuros dentro del
+entrenamiento, pero PaySim es un simulador y la prevalencia de fraude y los tipos de operación
+cambian entre periodos. La validación puede usarse para selección; el test final debe mantenerse
+reservado. El dataset no informa cuándo una etiqueta estuvo disponible, así que no se puede
+afirmar que estos cortes reproduzcan el retraso operativo de etiquetas.
+
+Las pruebas unitarias no requieren PostgreSQL. Las pruebas `integration` crean un esquema temporal
+con nombre aleatorio y lo eliminan al terminar; para ejecutarlas usa una base descartable indicada
+por `FRAUDSTREAM_TEST_DATABASE_URL`:
+
+```bash
+FRAUDSTREAM_TEST_DATABASE_URL="$DATABASE_URL" uv run pytest -m integration
+```
+
 ## Alcance actual
 
 El Sprint 01 implementa contratos, perfilado, snapshots materializados, esquema PostgreSQL e ingesta
-reanudable por bloques. No incluye almacenamiento remoto ni entrenamiento de modelos.
+reanudable por bloques y validación integral de datos. No incluye almacenamiento remoto ni
+entrenamiento de modelos.
