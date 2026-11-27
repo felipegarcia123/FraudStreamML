@@ -18,6 +18,8 @@ from fraudstream_ml.serving import (
     ServingSettings,
     load_verified_model,
     score_transaction,
+    validate_transaction_amount,
+    validate_transaction_type,
 )
 
 logger = logging.getLogger("fraudstream_ml.api")
@@ -35,12 +37,15 @@ class ScoreRequest(BaseModel):
         Field(ge=0, allow_inf_nan=False, description="Non-negative finite transaction amount"),
     ]
 
+    @field_validator("type", mode="before")
+    @classmethod
+    def type_must_be_supported(cls, value: object) -> str:
+        return validate_transaction_type(value)
+
     @field_validator("amount", mode="before")
     @classmethod
-    def amount_must_be_json_float(cls, value: object) -> object:
-        if type(value) is not float:
-            raise ValueError("amount must be a JSON floating-point number")
-        return value
+    def amount_must_be_json_float(cls, value: object) -> float:
+        return validate_transaction_amount(value)
 
 
 class ScoreResponse(BaseModel):

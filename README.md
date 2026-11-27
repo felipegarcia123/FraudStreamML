@@ -128,6 +128,37 @@ El hash se calcula en streaming, se vuelve a comprobar mientras se comprime y se
 materializado por bloques. Esto evita cargar el dataset completo, a costa de leer el original dos
 veces durante una creación nueva. Todos los artefactos bajo `data/` permanecen excluidos de Git.
 
+## Batch scoring local
+
+El batch scorer acepta un CSV con exactamente estas columnas y en este orden: `record_id,type,amount`.
+No admite etiquetas, señales de política, balances ni columnas adicionales. Los `record_id` deben
+ser únicos dentro del archivo. El procesamiento lee filas de forma incremental y predice por bloques;
+la comprobación global de duplicados usa SQLite temporal dentro del staging, que se elimina al
+publicar correctamente. Los scores son valores de riesgo no calibrados.
+
+El identificador `batch_id` depende del contenido del CSV y de los hashes de selección, modelo,
+configuración y código. `execution_id` identifica cada publicación inicial. Repetir un batch ya
+publicado verifica sus hashes y reutiliza el resultado sin volver a predecir. Staging interrumpido
+permanece visible para `audit`; no se elimina automáticamente. Los lotes se publican bajo
+`<output-root>/batches/<batch_id>` mediante rename atómico.
+
+CSV sintético de ejemplo: `examples/batch/scoring_input_v1.csv`.
+
+```bash
+FRAUDSTREAM_SELECTION_ID=eb06b98a2b8faaff513a7b17e6f8c8432fdb4ee57e4036c1f73e2b1163dd58f9 \
+  uv run python scripts/run_batch_scoring.py run \
+  examples/batch/scoring_input_v1.csv reports/batch-scores --chunksize 2
+
+uv run python scripts/run_batch_scoring.py verify reports/batch-scores <batch_id> \
+  --input-csv examples/batch/scoring_input_v1.csv
+
+uv run python scripts/run_batch_scoring.py audit reports/batch-scores
+```
+
+El CSV de entrada debe tratarse como datos potencialmente sensibles. Los mensajes CLI y logs no
+incluyen filas ni valores de transacción. Esta etapa no conecta con PostgreSQL ni procesa datos
+reales.
+
 ## Dataset local
 
 El CSV original se encuentra en `data/PS_20174392719_1491204439457_log.csv`. Se conserva en su

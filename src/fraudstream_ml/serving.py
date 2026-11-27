@@ -7,6 +7,7 @@ import importlib.metadata
 import math
 import pickle
 import platform
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ EXPECTED_FEATURE_COLUMNS = (
     "type__payment",
     "type__transfer",
 )
+EXPECTED_TRANSACTION_TYPES = ("CASH_IN", "CASH_OUT", "DEBIT", "PAYMENT", "TRANSFER")
 TRAINING_PIPELINE_SOURCES = (
     "src/fraudstream_ml/features.py",
     "src/fraudstream_ml/experiments.py",
@@ -87,6 +89,20 @@ class RiskScore:
     is_flagged: bool
     model_run_id: str
     calibrated_probability: bool = False
+
+
+def validate_transaction_type(value: object) -> str:
+    """Validate the same fixed transaction type contract used by HTTP and batch."""
+    if not isinstance(value, str) or value not in EXPECTED_TRANSACTION_TYPES:
+        raise ValueError("Unsupported transaction type")
+    return value
+
+
+def validate_transaction_amount(value: object) -> float:
+    """Require the API's finite, non-negative JSON floating-point amount contract."""
+    if type(value) is not float or not math.isfinite(value) or value < 0:
+        raise ValueError("Amount must be a finite non-negative float")
+    return value
 
 
 def _check_runtime_versions(environment: dict[str, Any]) -> None:
@@ -207,10 +223,24 @@ def _inference_matrix(
     amount: float,
     model: FrozenModel,
 ) -> np.ndarray:
-    # step is required by the legacy source feature contract; the frozen variant
-    # excludes it from output, so a fixed valid sentinel cannot affect the model.
+    return _inference_matrix_many([(transaction_type, amount)], model)
+
+
+def _inference_matrix_many(
+    transactions: Sequence[tuple[str, float]],
+    model: FrozenModel,
+) -> np.ndarray:
+    if not transactions:
+        return np.empty((0, len(EXPECTED_FEATURE_COLUMNS)), dtype=np.float32)
     source = pd.DataFrame(
-        [{"step": 1, "type": transaction_type, "amount": amount}],
+        [
+            {
+                "step": 1,
+                "type": validate_transaction_type(transaction_type),
+                "amount": validate_transaction_amount(amount),
+            }
+            for transaction_type, amount in transactions
+        ],
         columns=["step", "type", "amount"],
     )
     features = transform_features(source, model.feature_config)
@@ -227,26 +257,46 @@ def _inference_matrix(
     return matrix.astype(np.float32, copy=False)
 
 
-def score_transaction(
-    transaction_type: str,
-    amount: float,
+def score_transactions(
+    transactions: Sequence[tuple[str, float]],
     model: FrozenModel,
-) -> RiskScore:
-    """Transform and score one validated transaction without fitting anything."""
-    matrix = _inference_matrix(transaction_type, amount, model)
+) -> list[RiskScore]:
+    """Score a bounded batch using the same frozen transform and estimator as HTTP."""
+    matrix = _inference_matrix_many(transactions, model)
+    if not len(transactions):
+        return []
     probability_scores = np.asarray(model.estimator.predict_proba(matrix))
     classes = list(model.estimator.classes_)
     try:
         fraud_column = classes.index(1)
     except ValueError as error:
         raise FrozenModelLoadError("Selected estimator does not expose the fraud class") from error
-    score = float(probability_scores[0, fraud_column])
-    if not math.isfinite(score):
-        raise FrozenModelLoadError("Selected estimator returned a non-finite risk score")
-    return RiskScore(
-        risk_score=score,
-        threshold=model.threshold,
-        is_flagged=score >= model.threshold,
-        model_run_id=model.run_id,
-        calibrated_probability=False,
-    )
+    if probability_scores.shape != (len(transactions), len(classes)):
+        raise FrozenModelLoadError("Selected estimator returned an invalid score matrix")
+
+    results: list[RiskScore] = []
+    for row in probability_scores[:, fraud_column]:
+        score = float(row)
+        if not math.isfinite(score):
+            raise FrozenModelLoadError("Selected estimator returned a non-finite risk score")
+        results.append(
+            RiskScore(
+                risk_score=score,
+                threshold=model.threshold,
+                is_flagged=score >= model.threshold,
+                model_run_id=model.run_id,
+                calibrated_probability=False,
+            )
+        )
+    return results
+
+
+def score_transaction(
+    transaction_type: str,
+    amount: float,
+    model: FrozenModel,
+) -> RiskScore:
+    """Transform and score one validated transaction without fitting anything."""
+    validate_transaction_type(transaction_type)
+    validate_transaction_amount(amount)
+    return score_transactions([(transaction_type, amount)], model)[0]

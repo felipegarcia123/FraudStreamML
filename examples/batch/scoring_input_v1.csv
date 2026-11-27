@@ -1,0 +1,6 @@
+record_id,type,amount
+synthetic-0001,TRANSFER,150000.0
+synthetic-0002,CASH_OUT,275.5
+synthetic-0003,PAYMENT,0.0
+synthetic-0004,DEBIT,42.25
+synthetic-0005,CASH_IN,810.0
