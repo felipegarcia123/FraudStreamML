@@ -26,5 +26,8 @@ dist/
 # Generated profiling reports
 /reports/
 
+# Serialized experiment models
+/artifacts/
+
 # Generated profiling reports
 /reports/

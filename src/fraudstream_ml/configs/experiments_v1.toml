@@ -1,0 +1,95 @@
+catalog_version = "fraudstream_experiments_v1"
+default_seed = 42
+chunksize = 50000
+pilot_train_rows = 100000
+recall_at_k = 1000
+max_model_artifact_mib = 512
+materialized_fixed_overhead_mib = 512
+
+[candidates.sgd_logistic]
+version = "sgd_logistic_v1"
+library = "scikit-learn"
+package = "scikit-learn"
+estimator = "SGDClassifier"
+strategy = "incremental"
+seed_parameter = "random_state"
+memory_multiplier = 2
+enabled = true
+parameters = { loss = "log_loss", penalty = "l2", alpha = 0.0001, shuffle = true }
+
+[candidates.decision_tree]
+version = "decision_tree_v1"
+library = "scikit-learn"
+package = "scikit-learn"
+estimator = "DecisionTreeClassifier"
+strategy = "materialized"
+seed_parameter = "random_state"
+memory_multiplier = 6
+enabled = true
+parameters = { criterion = "gini", max_depth = 12, min_samples_leaf = 20 }
+
+[candidates.random_forest]
+version = "random_forest_v1"
+library = "scikit-learn"
+package = "scikit-learn"
+estimator = "RandomForestClassifier"
+strategy = "materialized"
+seed_parameter = "random_state"
+memory_multiplier = 12
+enabled = true
+parameters = { n_estimators = 50, max_depth = 12, min_samples_leaf = 20, n_jobs = 1 }
+
+[candidates.extra_trees]
+version = "extra_trees_v1"
+library = "scikit-learn"
+package = "scikit-learn"
+estimator = "ExtraTreesClassifier"
+strategy = "materialized"
+seed_parameter = "random_state"
+memory_multiplier = 12
+enabled = true
+parameters = { n_estimators = 50, max_depth = 12, min_samples_leaf = 20, n_jobs = 1 }
+
+[candidates.hist_gradient_boosting]
+version = "hist_gradient_boosting_v1"
+library = "scikit-learn"
+package = "scikit-learn"
+estimator = "HistGradientBoostingClassifier"
+strategy = "materialized"
+seed_parameter = "random_state"
+memory_multiplier = 8
+enabled = true
+parameters = { max_iter = 100, max_leaf_nodes = 31, max_bins = 127, min_samples_leaf = 50, early_stopping = false }
+
+[candidates.xgboost]
+version = "xgboost_v1"
+library = "xgboost"
+package = "xgboost"
+estimator = "XGBClassifier"
+strategy = "plugin_materialized"
+seed_parameter = "random_state"
+memory_multiplier = 12
+enabled = false
+parameters = { n_estimators = 100, max_depth = 8, learning_rate = 0.05, tree_method = "hist", n_jobs = 1 }
+
+[candidates.lightgbm]
+version = "lightgbm_v1"
+library = "lightgbm"
+package = "lightgbm"
+estimator = "LGBMClassifier"
+strategy = "plugin_materialized"
+seed_parameter = "random_state"
+memory_multiplier = 12
+enabled = false
+parameters = { n_estimators = 100, max_depth = 8, learning_rate = 0.05, n_jobs = 1, verbosity = -1 }
+
+[candidates.catboost]
+version = "catboost_v1"
+library = "catboost"
+package = "catboost"
+estimator = "CatBoostClassifier"
+strategy = "plugin_materialized"
+seed_parameter = "random_seed"
+memory_multiplier = 12
+enabled = false
+parameters = { iterations = 100, depth = 8, learning_rate = 0.05, thread_count = 1, verbose = false }

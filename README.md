@@ -355,5 +355,100 @@ uv run pytest
 ## Alcance actual
 
 El Sprint 01 implementa contratos, perfilado, snapshots materializados, esquema PostgreSQL e ingesta
-reanudable por bloques y validación integral de datos. Sprint 02 implementa preparación de features
-reproducible por bloques, sin entrenamiento de modelos.
+reanudable por bloques y validación integral de datos. Sprint 02 implementa preparación reproducible
+de features, particionado temporal y código para entrenar un baseline lineal por bloques; XGBoost y
+el entrenamiento automático permanecen fuera del alcance.
+
+## Baseline lineal de fraude
+
+El baseline de Sprint 02 compara una referencia constante con dos variantes incrementales de
+`SGDClassifier(loss="log_loss")`: `with_step` y `without_step`. Las estadísticas de escalado y los
+pesos inversos de clase se calculan solo con train. El estimador se actualiza por bloques; validation
+se usa para Average Precision, métricas al umbral que maximiza F1 y Recall@1000. La selección usa
+mayor Average Precision en validation y favorece `without_step` en un empate. Test no se lee durante
+el entrenamiento y se reserva para una evaluación final.
+
+El artefacto JSON pequeño combina las métricas de ambas variantes con los coeficientes y el escalado
+del candidato seleccionado. Registra hash del snapshot y configuraciones, semilla, versiones y
+parámetros. `/reports/` está excluido de Git. Repetir el comando con las mismas versiones, snapshot,
+configuración, semilla y tamaño de bloque debe producir el mismo contenido JSON.
+
+El artefacto usa pesos de clase inversos de train; por ello, sus scores no deben interpretarse como
+probabilidades calibradas. El umbral que maximiza F1 en validation es un criterio inicial, no una
+política de alertas aprobada. El K operativo queda fijado en 1.000 para poder comparar variantes.
+`amount` tiene una cola extrema y StandardScaler es sensible a valores atípicos; un baseline lineal
+puede quedar limitado aunque el escalado use solo estadísticas de train.
+
+El límite de memoria operativo es un chunk de 50.000 filas. La matriz densa del modelo ocupa como
+máximo cerca de 2,8 MB por variante (`50.000 × 7 × 8` bytes); los coeficientes y estadísticas son
+mínimos. Pandas conserva temporalmente el chunk fuente y sus features, así que se reserva un margen
+de proceso de 256 MiB y se puede reducir `--chunksize` en equipos más limitados. Ninguna partición
+completa se escribe a disco.
+
+El primer entrenamiento real es explícito y no se ejecuta como parte de las pruebas:
+
+```bash
+uv sync
+uv run python scripts/train_baseline.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --output reports/baseline_model.json --chunksize 50000 --seed 42
+```
+
+## Framework de experimentación
+
+`src/fraudstream_ml/configs/experiments_v1.toml` registra identificadores, versiones, estrategia,
+parámetros y estimación conservadora de memoria por candidato. El runner carga features del snapshot
+mediante el split solicitado, calcula escalado y pesos solo con train, y evalúa validation completo.
+No tiene ruta de lectura de test. El catálogo incluye SGD, árbol, Random Forest, Extra Trees e
+HistGradientBoosting de scikit-learn; XGBoost, LightGBM y CatBoost aparecen deshabilitados y no añaden
+dependencias hasta implementarlos/activarlos explícitamente.
+
+Las ejecuciones `pilot_train` seleccionan uniformemente, sin reemplazo, posiciones de train con
+semilla fija. El reporte identifica filas disponibles/usadas y hash de los ordinales muestreados; los
+pilots no son elegibles para leaderboard oficial. Validation siempre se evalúa completa. Las
+ejecuciones `full_train` incrementales usan bloques; los estimadores materializados requieren
+`--max-memory-mib`, pasan un preflight conservador y nunca cambian silenciosamente a un subconjunto.
+El límite es una estimación, no un hard limit del sistema operativo; los reportes conservan RSS
+máximo medido y duración para ajustar presupuestos futuros.
+
+Los modelos serializados van a `artifacts/models/`; los reportes y `leaderboard.json` a
+`reports/experiments/`. Ambas rutas están excluidas de Git. El leaderboard compara dentro de grupos
+con el mismo snapshot, configuración/variante, modo, filas de train, semilla y tamaño de bloque; los
+pilots y los entrenamientos completos quedan separados. Los reportes registran además
+hiperparámetros y duración.
+
+Lista candidatos e importa el baseline existente sin reentrenarlo:
+
+```bash
+uv run python scripts/run_experiment.py --list-candidates
+uv run python scripts/run_experiment.py \
+  --import-baseline reports/baseline_model.json
+```
+
+Ejecuta un piloto pequeño con validation completa:
+
+```bash
+uv run python scripts/run_experiment.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --candidate decision_tree --variant without_step --mode pilot_train \
+  --pilot-train-rows 50000 --seed 42 --chunksize 10000
+```
+
+Una ejecución completa materializada exige definir explícitamente un presupuesto después de comprobar
+la RAM disponible. Por ejemplo, si el límite aprobado localmente es 4096 MiB:
+
+```bash
+uv run python scripts/run_experiment.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --candidate extra_trees --variant without_step --mode full_train \
+  --max-memory-mib 4096 --seed 42 --chunksize 50000
+```
+
+SGD también puede ejecutarse completo por bloques, pero sigue siendo una orden explícita:
+
+```bash
+uv run python scripts/run_experiment.py \
+  data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
+  --candidate sgd_logistic --variant without_step --mode full_train \
+  --seed 42 --chunksize 50000
+```
