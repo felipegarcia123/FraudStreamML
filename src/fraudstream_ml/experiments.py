@@ -868,5 +868,7 @@ def _run_experiment(
         staging_path=staging_path,
     )
     rebuild_leaderboard(artifact_root_path)
-    report["artifacts"]["bundle_path"] = bundle_path.relative_to(artifact_root_path).as_posix()
+    report["artifacts"]["bundle_path"] = bundle_path.relative_to(
+        artifact_root_path.resolve(strict=True)
+    ).as_posix()
     return report

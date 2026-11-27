@@ -195,7 +195,11 @@ def begin_staging(
 ) -> Path:
     """Create a uniquely named, discoverable record before training starts."""
     root = Path(artifact_root)
+    root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve(strict=True)
     staging_root = root / ".staging"
+    if staging_root.is_symlink():
+        raise ArtifactIntegrityError("The .staging directory must not be a symlink")
     staging_root.mkdir(parents=True, exist_ok=True)
     _fsync_directory(root)
     _fsync_directory(staging_root)
@@ -357,14 +361,18 @@ def publish_bundle(
     if len(run_id) != 32 or any(character not in "0123456789abcdef" for character in run_id):
         raise ValueError("run_id must be a 32-character lowercase UUID hex value")
     root = Path(artifact_root)
+    root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve(strict=True)
     staging_root = root / ".staging"
     runs_root = root / "runs"
+    if staging_root.is_symlink() or runs_root.is_symlink():
+        raise ArtifactIntegrityError("Artifact store directories must not be symlinks")
     staging_root.mkdir(parents=True, exist_ok=True)
     runs_root.mkdir(parents=True, exist_ok=True)
     _fsync_directory(root)
     _fsync_directory(staging_root)
     _fsync_directory(runs_root)
-    staging = (
+    staging_input = (
         Path(staging_path)
         if staging_path is not None
         else begin_staging(
@@ -374,7 +382,18 @@ def publish_bundle(
             reproduction=reproduction,
         )
     )
-    if staging.parent != staging_root or not staging.is_dir():
+    if staging_input.is_symlink():
+        raise ArtifactIntegrityError("Staging directory must not be a symlink")
+    try:
+        staging = staging_input.resolve(strict=True)
+        resolved_staging_root = staging_root.resolve(strict=True)
+    except OSError as error:
+        raise ArtifactIntegrityError("Staging directory or root does not exist") from error
+    if (
+        not staging.is_dir()
+        or resolved_staging_root.parent != root
+        or staging.parent != resolved_staging_root
+    ):
         raise ArtifactIntegrityError("Staging directory must be an existing child of .staging")
 
     _write_bytes(staging / "model.pkl", model_payload)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import pickle
 import subprocess
 from pathlib import Path
@@ -17,6 +18,7 @@ from fraudstream_ml.experiment_store import (
     ArtifactIntegrityError,
     PublicationConflict,
     audit_artifact_store,
+    begin_staging,
     build_experiment_identity,
     git_provenance,
     list_incomplete_staging,
@@ -136,6 +138,54 @@ def test_runner_pilot_uses_train_only_and_full_validation(
     )
     assert report["reproducibility"]["git"]["commit"]
     assert set(REPRODUCIBILITY_FILES).issubset(report["reproducibility"]["source_sha256"])
+
+
+def test_cli_default_relative_artifact_root_publishes_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = _small_snapshot(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    report = run_experiment(
+        snapshot,
+        "decision_tree",
+        feature_variant="without_step",
+        mode="pilot_train",
+        pilot_train_rows=50_000,
+        seed=42,
+        chunksize=10_000,
+        artifact_root=Path("artifacts/experiments"),
+    )
+
+    bundle = tmp_path / "artifacts/experiments" / "runs" / report["run_id"]
+    assert report["artifacts"]["bundle_path"] == f"runs/{report['run_id']}"
+    assert verify_bundle(bundle)["report"]["run_id"] == report["run_id"]
+
+
+def test_relative_artifact_root_from_project_working_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = _small_snapshot(tmp_path)
+    project_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(project_root)
+    relative_root = Path(os.path.relpath(tmp_path / "project-relative-store", project_root))
+
+    report = run_experiment(
+        snapshot,
+        "decision_tree",
+        mode="pilot_train",
+        seed=43,
+        pilot_train_rows=3,
+        chunksize=2,
+        artifact_root=relative_root,
+    )
+
+    canonical_root = (project_root / relative_root).resolve()
+    bundle = canonical_root / "runs" / report["run_id"]
+    assert bundle.is_dir()
+    assert verify_bundle(bundle)["report"]["experiment_id"] == report["experiment_id"]
 
 
 def test_full_materialized_candidate_requires_explicit_memory_budget() -> None:
@@ -379,7 +429,7 @@ def test_interrupted_staging_is_detectable_and_not_leaderboarded(
     assert leaderboard["incomplete_staging"]
 
 
-def test_interrupted_training_leaves_a_running_attempt_record(
+def test_interrupted_training_leaves_a_failed_attempt_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -412,6 +462,30 @@ def test_publication_lock_rejects_concurrent_writer(tmp_path: Path) -> None:
     (artifacts / ".publish.lock").mkdir()
     with pytest.raises(PublicationConflict, match="lock already exists"):
         _publish_minimal_bundle(tmp_path)
+
+
+def test_publish_rejects_staging_from_another_artifact_root(tmp_path: Path) -> None:
+    experiment_id, reproduction = _minimal_reproduction(tmp_path / "identity")
+    run_id = "b" * 32
+    outside_stage = begin_staging(
+        tmp_path / "outside-store",
+        run_id=run_id,
+        experiment_id=experiment_id,
+        reproduction=reproduction,
+    )
+
+    with pytest.raises(ArtifactIntegrityError, match="child of .staging"):
+        publish_bundle(
+            tmp_path / "intended-store",
+            run_id=run_id,
+            experiment_id=experiment_id,
+            model_payload=b"synthetic-model",
+            report={},
+            reproduction=reproduction,
+            staging_path=outside_stage,
+        )
+
+    assert outside_stage.is_dir()
 
 
 def test_auxiliary_code_and_lock_changes_change_experiment_identity(tmp_path: Path) -> None:
