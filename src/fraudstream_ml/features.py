@@ -138,6 +138,17 @@ def load_feature_config(
     )
 
 
+def split_for_step(
+    step: int,
+    partitions: tuple[tuple[str, int, int], ...],
+) -> str | None:
+    """Return the one configured temporal split containing a simulated step."""
+    matches = [name for name, lower, upper in partitions if lower <= step <= upper]
+    if len(matches) > 1:
+        raise ValueError(f"Step {step} belongs to overlapping temporal partitions: {matches}")
+    return matches[0] if matches else None
+
+
 def transform_features(source: pd.DataFrame, config: FeatureConfig) -> pd.DataFrame:
     """Apply fixed transforms shared by snapshot batches and inference inputs."""
     if not source.columns.is_unique:

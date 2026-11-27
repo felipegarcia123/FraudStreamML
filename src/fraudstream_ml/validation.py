@@ -23,15 +23,13 @@ from fraudstream_ml.contracts import (
     SOURCE_SCHEMA_VERSION,
     TARGET_COLUMN,
 )
+from fraudstream_ml.features import load_feature_config, split_for_step
 from fraudstream_ml.profiling import CSV_DTYPES
 from fraudstream_ml.snapshots import verify_snapshot
 
 DEFAULT_VALIDATION_CHUNK_SIZE = 50_000
-PARTITIONS = (
-    ("train", 1, 520),
-    ("validation", 521, 631),
-    ("test", 632, 743),
-)
+FEATURE_CONFIG = load_feature_config()
+PARTITIONS = FEATURE_CONFIG.temporal_partitions
 DB_FEATURE_COLUMNS = tuple(INFERENCE_FEATURE_COLUMNS)
 DB_FORBIDDEN_FEATURE_COLUMNS = frozenset(
     {
@@ -52,10 +50,7 @@ DB_FORBIDDEN_FEATURE_COLUMNS = frozenset(
 
 
 def _partition_for_step(step: int) -> str | None:
-    for name, minimum, maximum in PARTITIONS:
-        if minimum <= step <= maximum:
-            return name
-    return None
+    return split_for_step(step, PARTITIONS)
 
 
 def inference_view_check(columns: tuple[str, ...] | list[str]) -> dict[str, Any]:
@@ -120,6 +115,8 @@ def _inspect_verified_snapshot(
     partition_fraud: Counter[str] = Counter()
     partition_types: dict[str, Counter[str]] = {name: Counter() for name, _, _ in PARTITIONS}
     unassigned_steps = 0
+    step_assignments: dict[int, str] = {}
+    conflicting_step_assignments = 0
     minimum_step: int | None = None
     maximum_step: int | None = None
 
@@ -146,6 +143,9 @@ def _inspect_verified_snapshot(
             if partition is None:
                 unassigned_steps += 1
                 continue
+            previous_partition = step_assignments.setdefault(simulated_step, partition)
+            if previous_partition != partition:
+                conflicting_step_assignments += 1
             partition_rows[partition] += 1
             partition_fraud[partition] += label
             partition_types[partition][transaction_kind] += 1
@@ -190,6 +190,12 @@ def _inspect_verified_snapshot(
             "expected_unassigned_rows": 0,
         },
         {
+            "name": "each_step_belongs_to_exactly_one_partition",
+            "passed": conflicting_step_assignments == 0,
+            "actual_conflicting_step_assignments": conflicting_step_assignments,
+            "expected_conflicting_step_assignments": 0,
+        },
+        {
             "name": "partition_counts_cover_snapshot",
             "passed": sum(partition_rows.values()) == row_count,
             "actual_partition_rows": sum(partition_rows.values()),
@@ -232,6 +238,13 @@ def _inspect_verified_snapshot(
         },
         "transaction_types": dict(sorted(type_counts.items())),
         "partitions": _partition_summary(partition_rows, partition_fraud, partition_types),
+        "temporal_partition_config": {
+            "feature_version": FEATURE_CONFIG.feature_version,
+            "feature_config_sha256": FEATURE_CONFIG.sha256,
+            "ranges": [
+                {"name": name, "step_min": low, "step_max": high} for name, low, high in PARTITIONS
+            ],
+        },
         "unassigned_step_rows": unassigned_steps,
         "checks": checks,
     }

@@ -322,12 +322,27 @@ centavos, pero IEEE-754 no representa todos los decimales exactamente. Si una et
 aritmética monetaria exacta, debe introducirse como una nueva versión explícita de transformación.
 
 Las particiones train (1–520), validation (521–631) y test (632–743) están declaradas en la
-configuración. Son horas ordinales simuladas, no fechas reales. Las tasas de fraude observadas en el
-snapshot completo son aproximadamente 0,095 %, 0,617 % y 1,399 %, respectivamente; esta deriva del
-simulador puede afectar la evaluación. No se ajusta ningún transformador con validation o test. Si
-se añaden normalización, imputación o selección aprendida, deberá ajustarse solo con train y luego
-aplicarse sin cambios a validation/test e inferencia. Cada partición solicitada vuelve a recorrer el
-snapshot en streaming; esto limita RAM y evita copias temporales, a costa de lecturas adicionales.
+configuración y se validan como intervalos contiguos y no solapados. La selección usa `step` de cada
+transacción, por lo que todas las transacciones del mismo step quedan juntas. La auditoría streaming
+comprueba que todas las filas pertenecen a un intervalo y que la suma de conteos cubre el snapshot.
+Son horas ordinales simuladas, no fechas reales. Las tasas de fraude observadas en el snapshot
+completo son aproximadamente 0,095 %, 0,617 % y 1,399 %, respectivamente; esta deriva del simulador
+puede afectar la evaluación. Las particiones son además muy desiguales en tamaño: train contiene
+6.082.007 filas, validation 191.147 y test 89.466; el fraude es extremadamente infrecuente en train
+y su prevalencia aumenta en los periodos posteriores.
+
+La variante `with_step` puede aprender una dependencia de hora que aproveche patrones propios del
+simulador. Se debe comparar con `without_step` y reportar los resultados por periodo; no interpretar
+`step` como calendario ni asumir que esta señal se generaliza a producción. PaySim no proporciona
+tiempo de disponibilidad de las etiquetas, así que el corte no modela por sí solo el retraso real de
+etiquetado.
+
+El futuro entrenamiento debe recorrer `split="train"` para ajustar cualquier transformación con
+parámetros, congelar esos parámetros y luego evaluar/seleccionar en `split="validation"`. El test
+(steps 632–743) se reserva para una evaluación final después de fijar modelo e hiperparámetros; no
+debe alimentar selección, ajuste ni decisiones iterativas. En la Etapa 8 no se ajusta ningún
+transformador ni se entrena un modelo. Cada split se procesa por bloques y una pasada independiente;
+no se materializa una copia completa del dataset.
 
 Comandos de calidad:
 

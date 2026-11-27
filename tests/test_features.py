@@ -12,6 +12,7 @@ from fraudstream_ml.features import (
     UnknownCategoryError,
     iter_snapshot_batches,
     load_feature_config,
+    split_for_step,
     transform_features,
 )
 from fraudstream_ml.snapshots import create_snapshot
@@ -149,3 +150,77 @@ def test_config_and_transform_are_reproducible() -> None:
         transform_features(source, config_two),
         check_exact=True,
     )
+
+
+def test_temporal_partition_boundaries_are_exact_and_exclusive() -> None:
+    config = load_feature_config()
+
+    assert config.temporal_partitions == (
+        ("train", 1, 520),
+        ("validation", 521, 631),
+        ("test", 632, 743),
+    )
+    assert split_for_step(520, config.temporal_partitions) == "train"
+    assert split_for_step(521, config.temporal_partitions) == "validation"
+    assert split_for_step(631, config.temporal_partitions) == "validation"
+    assert split_for_step(632, config.temporal_partitions) == "test"
+    assert split_for_step(0, config.temporal_partitions) is None
+    assert split_for_step(744, config.temporal_partitions) is None
+
+
+def test_temporal_batches_cover_boundary_rows_once_without_label_leakage(
+    tmp_path: Path,
+) -> None:
+    boundary_rows = [
+        [step, "PAYMENT", float(step), f"C{step}", 10.0, 10.0, f"M{step}", 0.0, 0.0, 1, 0]
+        for step in (520, 521, 631, 632)
+    ]
+    source_path = tmp_path / "boundary_source.csv"
+    with source_path.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        writer.writerow(SOURCE_COLUMNS)
+        writer.writerows(boundary_rows)
+    snapshot_path = create_snapshot(source_path, tmp_path / "snapshots", chunksize=2).path
+    config = load_feature_config(variant="without_step")
+
+    observed: dict[str, list[tuple[int, int, int]]] = {}
+    for split in ("train", "validation", "test"):
+        rows: list[tuple[int, int, int]] = []
+        for batch in iter_snapshot_batches(snapshot_path, config, chunksize=1, split=split):
+            assert batch.snapshot_id == snapshot_path.name
+            assert batch.feature_config_sha256 == config.sha256
+            assert batch.split == split
+            assert "isFraud" not in batch.X.columns
+            rows.extend(
+                zip(
+                    batch.steps.tolist(),
+                    batch.source_record_numbers.tolist(),
+                    batch.y.tolist(),
+                    strict=True,
+                )
+            )
+        observed[split] = rows
+
+    assert observed == {
+        "train": [(520, 1, 1)],
+        "validation": [(521, 2, 1), (631, 3, 1)],
+        "test": [(632, 4, 1)],
+    }
+    all_ordinals = [record for split_rows in observed.values() for _, record, _ in split_rows]
+    assert sorted(all_ordinals) == [1, 2, 3, 4]
+    assert len(all_ordinals) == len(set(all_ordinals))
+
+
+def test_temporal_config_rejects_gaps_and_overlaps(tmp_path: Path) -> None:
+    config_path = Path(__file__).parents[1] / "src/fraudstream_ml/configs/features_v1.toml"
+    original = config_path.read_text(encoding="utf-8")
+
+    gap_path = tmp_path / "gap.toml"
+    gap_path.write_text(original.replace("step_min = 521", "step_min = 522"), encoding="utf-8")
+    with pytest.raises(ValueError, match="contiguous and non-overlapping"):
+        load_feature_config(gap_path)
+
+    overlap_path = tmp_path / "overlap.toml"
+    overlap_path.write_text(original.replace("step_min = 521", "step_min = 520"), encoding="utf-8")
+    with pytest.raises(ValueError, match="contiguous and non-overlapping"):
+        load_feature_config(overlap_path)

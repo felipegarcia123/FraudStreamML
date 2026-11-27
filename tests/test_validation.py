@@ -71,6 +71,21 @@ def test_snapshot_streaming_counts_temporal_partitions(tmp_path: Path) -> None:
     assert result["partitions"]["train"]["transaction_types"]["PAYMENT"] == 1
     assert result["partitions"]["validation"]["rows"] == 1
     assert result["partitions"]["test"]["rows"] == 1
+    assert result["temporal_partition_config"]["ranges"] == [
+        {"name": "train", "step_min": 1, "step_max": 520},
+        {"name": "validation", "step_min": 521, "step_max": 631},
+        {"name": "test", "step_min": 632, "step_max": 743},
+    ]
+    assert all(
+        check["passed"]
+        for check in result["checks"]
+        if check["name"]
+        in {
+            "all_steps_belong_to_declared_partitions",
+            "each_step_belongs_to_exactly_one_partition",
+            "partition_counts_cover_snapshot",
+        }
+    )
     assert result["step"]["meaning"] == "PaySim simulated ordinal hour; not a calendar timestamp"
     assert result["record_identity"]["distinct_ordinals"] == 4
 
