@@ -1,0 +1,13 @@
+baseline_version = "fraudstream_baseline_v1"
+random_seed = 42
+chunksize = 50000
+loss = "log_loss"
+penalty = "l2"
+alpha = 0.0001
+max_epochs = 1
+class_balance = "inverse_frequency"
+selection_metric = "average_precision"
+threshold_objective = "max_f1"
+threshold_tie_break = "higher_recall_then_higher_threshold"
+recall_at_k = 1000
+selection_tie_break = "without_step"
