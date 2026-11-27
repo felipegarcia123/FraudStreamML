@@ -197,7 +197,7 @@ comando es seguro. Las pruebas de integración usan una base descartable indicad
 `FRAUDSTREAM_TEST_DATABASE_URL` y crean un esquema aislado:
 
 ```bash
-FRAUDSTREAM_TEST_DATABASE_URL="$DATABASE_URL" uv run pytest -m integration
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run pytest -m integration
 ```
 
 Verifica conteos y métricas con SQL:
@@ -282,11 +282,63 @@ con nombre aleatorio y lo eliminan al terminar; para ejecutarlas usa una base de
 por `FRAUDSTREAM_TEST_DATABASE_URL`:
 
 ```bash
-FRAUDSTREAM_TEST_DATABASE_URL="$DATABASE_URL" uv run pytest -m integration
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run pytest -m integration
+```
+
+## Feature engineering reproducible
+
+La configuración versionada está en `src/fraudstream_ml/configs/features_v1.toml`. Define como únicas entradas
+permitidas `step`, `type` y `amount`; excluye la etiqueta, la señal de política, los cuatro balances
+y los identificadores de origen/destino. La transformación es fija, no aprende parámetros de los
+datos: `type` usa cinco columnas one-hot en orden explícito, las categorías desconocidas se rechazan,
+`amount` conserva su valor como `float64` sin escalado y `step` se puede incluir o excluir.
+
+La variante `without_step` permite comparar el pipeline sin la hora simulada. Ambas variantes
+comparten el resto de las reglas y el mismo código para entrenamiento e inferencia. El generador
+`iter_snapshot_batches` verifica el snapshot, valida cada bloque con Pandera y emite `X`, `y`, los
+ordinales de registro y `step` como metadatos separados. Ninguna columna de etiqueta o política
+entra en `X`. Cada lote incluye SHA-256 del snapshot, versión del contrato, versión y hash de la
+configuración. No se escriben copias del dataset ni se carga entero en memoria.
+
+Ejemplo para consumir solo train en bloques:
+
+```python
+from fraudstream_ml.features import iter_snapshot_batches, load_feature_config
+
+config = load_feature_config(variant="with_step")
+for batch in iter_snapshot_batches(
+    "data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b",
+    config,
+    split="train",
+    chunksize=50000,
+):
+    X, y = batch.X, batch.y  # target separada; aún no se entrena ningún modelo
+```
+
+Para inferencia, aplica `transform_features` a las columnas devueltas por
+`inference_features_v1`; la vista ya expone solo `step`, `type` y `amount`. El tratamiento de
+`amount` es identidad en `float64`, igual al contrato Pandera actual; PaySim contiene valores a
+centavos, pero IEEE-754 no representa todos los decimales exactamente. Si una etapa futura requiere
+aritmética monetaria exacta, debe introducirse como una nueva versión explícita de transformación.
+
+Las particiones train (1–520), validation (521–631) y test (632–743) están declaradas en la
+configuración. Son horas ordinales simuladas, no fechas reales. Las tasas de fraude observadas en el
+snapshot completo son aproximadamente 0,095 %, 0,617 % y 1,399 %, respectivamente; esta deriva del
+simulador puede afectar la evaluación. No se ajusta ningún transformador con validation o test. Si
+se añaden normalización, imputación o selección aprendida, deberá ajustarse solo con train y luego
+aplicarse sin cambios a validation/test e inferencia. Cada partición solicitada vuelve a recorrer el
+snapshot en streaming; esto limita RAM y evita copias temporales, a costa de lecturas adicionales.
+
+Comandos de calidad:
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
 ```
 
 ## Alcance actual
 
 El Sprint 01 implementa contratos, perfilado, snapshots materializados, esquema PostgreSQL e ingesta
-reanudable por bloques y validación integral de datos. No incluye almacenamiento remoto ni
-entrenamiento de modelos.
+reanudable por bloques y validación integral de datos. Sprint 02 implementa preparación de features
+reproducible por bloques, sin entrenamiento de modelos.

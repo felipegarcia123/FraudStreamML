@@ -1,0 +1,26 @@
+feature_version = "fraudstream_features_v1"
+source_schema_version = "paysim_source_v1"
+allowed_input_columns = ["step", "type", "amount"]
+type_encoding = "fixed_one_hot"
+type_categories = ["CASH_IN", "CASH_OUT", "DEBIT", "PAYMENT", "TRANSFER"]
+unknown_type_policy = "error"
+amount_transform = "identity"
+amount_dtype = "float64"
+
+[variants.with_step]
+include_step = true
+
+[variants.without_step]
+include_step = false
+
+[temporal_partitions.train]
+step_min = 1
+step_max = 520
+
+[temporal_partitions.validation]
+step_min = 521
+step_max = 631
+
+[temporal_partitions.test]
+step_min = 632
+step_max = 743
