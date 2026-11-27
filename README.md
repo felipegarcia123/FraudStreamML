@@ -159,6 +159,54 @@ El CSV de entrada debe tratarse como datos potencialmente sensibles. Los mensaje
 incluyen filas ni valores de transacción. Esta etapa no conecta con PostgreSQL ni procesa datos
 reales.
 
+## Data drift y prediction drift
+
+La referencia versionada se construye con `iter_snapshot_batches(..., split="train")`. Los histogramas
+de `amount` usan bins fijos definidos en `monitoring_v1.toml` y conteos exactos del split train; la
+distribución de `type` incluye todas las categorías aunque alguna tenga conteo cero. La distribución
+de scores se calcula sobre una muestra uniforme determinista de train (por defecto 50.000 filas),
+sin leer etiquetas para las estadísticas ni ajustar el modelo. Es una distribución in-sample, no una
+estimación de calidad predictiva ni una distribución de probabilidades calibradas.
+
+El monitor verifica los hashes del batch, referencia y selección antes de producir el reporte.
+Calcula PSI para `amount` y `risk_score`, distancia de variación total para `type`, y el cambio
+absoluto de la tasa `is_flagged` usando el umbral congelado. Los límites warning/alert y el tamaño
+mínimo de lote están versionados en `src/fraudstream_ml/configs/monitoring_v1.toml`. Son umbrales
+heurísticos para orientar investigación: no son pruebas estadísticas ni demuestran deterioro del
+modelo. Lotes bajo el mínimo aparecen como `insufficient_sample`; sus señales siguen visibles, pero
+no permiten una conclusión fiable.
+
+Los builders y reportes se publican como bundles inmutables con hashes y staging auditable. Los
+reintentos idénticos verifican y reutilizan los bundles publicados; los staging interrumpidos se
+conservan para auditoría. Los datos de entrada no se copian al reporte. La verificación del snapshot
+lee el artefacto comprimido completo por integridad; solo filas del split train entran a las
+estadísticas. El monitor no accede a PostgreSQL, no evalúa test y no vuelve a entrenar.
+
+Pruebas locales totalmente sintéticas:
+
+```bash
+uv run pytest tests/test_monitoring.py -q
+```
+
+CLI disponible para referencias y lotes publicados:
+
+```bash
+uv run python scripts/monitor_drift.py build-reference \
+  <snapshot_dir> reports/drift --chunksize 100000 --sample-size 50000
+
+uv run python scripts/monitor_drift.py verify-reference \
+  reports/drift <reference_id>
+
+uv run python scripts/monitor_drift.py monitor \
+  <batch_root> <batch_id> reports/drift <reference_id> reports/drift-reports
+
+uv run python scripts/monitor_drift.py verify-report \
+  reports/drift-reports <monitor_id>
+
+uv run python scripts/monitor_drift.py audit-references reports/drift
+uv run python scripts/monitor_drift.py audit-reports reports/drift-reports
+```
+
 ## Dataset local
 
 El CSV original se encuentra en `data/PS_20174392719_1491204439457_log.csv`. Se conserva en su

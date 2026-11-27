@@ -1,0 +1,17 @@
+monitoring_version = "fraudstream_monitoring_v1"
+
+[reference]
+sample_size = 50000
+seed = 42
+amount_upper_edges = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
+score_edges = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+
+[drift]
+psi_smoothing = 0.000001
+psi_warn = 0.1
+psi_alert = 0.25
+type_total_variation_warn = 0.1
+type_total_variation_alert = 0.25
+flag_rate_delta_warn = 0.05
+flag_rate_delta_alert = 0.1
+minimum_batch_rows = 1000
