@@ -29,6 +29,15 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
 from fraudstream_ml.experiment_metrics import CLASS_LABELS, evaluate_scores
+from fraudstream_ml.experiment_store import (
+    REPRODUCIBILITY_FILES,
+    begin_staging,
+    build_experiment_identity,
+    mark_staging_failed,
+    new_run_id,
+    publish_bundle,
+    rebuild_leaderboard,
+)
 from fraudstream_ml.features import (
     FeatureBatch,
     FeatureConfig,
@@ -339,6 +348,18 @@ def _scores_for(estimator: Any, matrix: np.ndarray) -> np.ndarray:
     raise ExperimentError("Candidate must expose predict_proba or decision_function")
 
 
+def _locked_dependency_versions(lock_path: Path) -> dict[str, str | None]:
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    versions: dict[str, str | None] = {}
+    for package in lock.get("package", []):
+        name = str(package["name"])
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    return versions
+
+
 def _evaluate_validation(
     snapshot: Path,
     config: FeatureConfig,
@@ -429,43 +450,11 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
-def update_leaderboard(report: dict[str, Any], leaderboard_path: str | Path) -> dict[str, Any]:
-    """Upsert a report and rank only within matching snapshot/variant/mode groups."""
-    path = Path(leaderboard_path)
-    existing = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"runs": []}
-    runs = {item["run_id"]: item for item in existing.get("runs", [])}
-    selection = report["selection"]
-    metrics = report["metrics"]
-    runs[report["run_id"]] = {
-        "run_id": report["run_id"],
-        "candidate_id": report["candidate"]["id"],
-        "candidate_version": report["candidate"]["version"],
-        "candidate_parameters": report["candidate"]["parameters"],
-        "snapshot_id": report["snapshot"]["snapshot_id"],
-        "feature_variant": selection["feature_variant"],
-        "feature_config_sha256": report["configuration"]["feature_config_sha256"],
-        "mode": selection["mode"],
-        "training_rows_used": report["training"]["rows_used"],
-        "seed": report["configuration"]["seed"],
-        "chunksize": report["configuration"]["chunksize"],
-        "validation_rows": metrics["rows"],
-        "validation_complete": report["validation"]["complete"],
-        "average_precision": metrics["average_precision"],
-        "recall_at_k": metrics["recall_at_k"],
-        "duration_seconds": report["resources"]["duration_seconds"],
-        "peak_rss_mib": report["resources"]["peak_rss_mib"],
-        "estimated_peak_working_set_mib": report["resources"]["estimated_peak_working_set_mib"],
-        "explicit_memory_budget_mib": report["resources"]["explicit_memory_budget_mib"],
-        "official_comparison_eligible": selection["mode"] == "full_train"
-        and report["validation"]["complete"],
-    }
-    return _write_leaderboard_entries(runs.values(), path)
-
-
-def _write_leaderboard_entries(
+def _write_legacy_leaderboard_entries(
     entries: Any,
     leaderboard_path: str | Path,
 ) -> dict[str, Any]:
+    """Write the explicitly requested historical index; modern leaderboard reads bundles."""
     items = list(entries)
     items.sort(
         key=lambda item: (
@@ -546,7 +535,7 @@ def register_baseline_artifact(
     )
     entries = {item["run_id"]: item for item in existing.get("runs", [])}
     entries[entry["run_id"]] = entry
-    return _write_leaderboard_entries(entries.values(), leaderboard_path)
+    return _write_legacy_leaderboard_entries(entries.values(), leaderboard_path)
 
 
 def run_experiment(
@@ -559,8 +548,41 @@ def run_experiment(
     chunksize: int | None = None,
     pilot_train_rows: int | None = None,
     max_memory_mib: int | None = None,
-    model_dir: str | Path = "artifacts/models",
-    report_dir: str | Path = "reports/experiments",
+    artifact_root: str | Path = "artifacts/experiments",
+) -> dict[str, Any]:
+    """Run one candidate and retain a failed staging record if it aborts."""
+    staging_holder: list[Path] = []
+    try:
+        return _run_experiment(
+            snapshot_path,
+            candidate_id,
+            feature_variant=feature_variant,
+            mode=mode,
+            seed=seed,
+            chunksize=chunksize,
+            pilot_train_rows=pilot_train_rows,
+            max_memory_mib=max_memory_mib,
+            artifact_root=artifact_root,
+            _staging_holder=staging_holder,
+        )
+    except BaseException as error:
+        if staging_holder:
+            mark_staging_failed(staging_holder[0], error)
+        raise
+
+
+def _run_experiment(
+    snapshot_path: str | Path,
+    candidate_id: str,
+    *,
+    feature_variant: str = "without_step",
+    mode: str = "pilot_train",
+    seed: int | None = None,
+    chunksize: int | None = None,
+    pilot_train_rows: int | None = None,
+    max_memory_mib: int | None = None,
+    artifact_root: str | Path = "artifacts/experiments",
+    _staging_holder: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Run one explicitly requested candidate; this function never loads test."""
     if mode not in {"pilot_train", "full_train"}:
@@ -595,6 +617,71 @@ def run_experiment(
         raise ExperimentError("Experiment runner requires a paysim_source_v1 snapshot")
     feature_config = load_feature_config(variant=feature_variant)
     estimator = _estimator_for(spec, actual_seed)
+    try:
+        package_version = importlib.metadata.version(spec.package)
+    except importlib.metadata.PackageNotFoundError:
+        package_version = "unknown"
+    environment = {
+        "python_version": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "scikit_learn_version": sklearn.__version__,
+        "numpy_version": np.__version__,
+        "pandas_version": importlib.metadata.version("pandas"),
+        "candidate_package_version": package_version,
+        "locked_dependency_versions": _locked_dependency_versions(
+            Path(__file__).resolve().parents[2] / "uv.lock"
+        ),
+    }
+    identity_inputs = {
+        "protocol_version": "fraudstream_experiment_protocol_v2",
+        "snapshot": {
+            "snapshot_id": manifest["snapshot_id"],
+            "source_sha256": manifest["source"]["sha256"],
+            "artifact_sha256": manifest["artifact"]["sha256"],
+            "row_count": manifest["dataset"]["row_count"],
+        },
+        "candidate": {
+            "id": spec.candidate_id,
+            "version": spec.version,
+            "library": spec.library,
+            "package": spec.package,
+            "package_version": package_version,
+            "parameters": {**spec.parameters, spec.seed_parameter: actual_seed},
+        },
+        "features": {
+            "variant": feature_variant,
+            "version": feature_config.feature_version,
+            "config_sha256": feature_config.sha256,
+        },
+        "execution": {
+            "mode": mode,
+            "seed": actual_seed,
+            "chunksize": actual_chunksize,
+            "pilot_train_rows_limit": sample_limit if mode == "pilot_train" else None,
+            "max_memory_mib": max_memory_mib,
+            "recall_at_k": catalog.recall_at_k,
+            "class_balance": "inverse_frequency_from_training_rows",
+        },
+        "environment": environment,
+    }
+    repo_root = Path(__file__).resolve().parents[2]
+    experiment_id, reproduction = build_experiment_identity(
+        identity_inputs,
+        repo_root=repo_root,
+        source_paths=REPRODUCIBILITY_FILES,
+    )
+    run_id = new_run_id()
+    artifact_root_path = Path(artifact_root)
+    staging_path = begin_staging(
+        artifact_root_path,
+        run_id=run_id,
+        experiment_id=experiment_id,
+        reproduction=reproduction,
+    )
+    if _staging_holder is not None:
+        _staging_holder.append(staging_path)
 
     pilot_ids: np.ndarray | None = None
     pilot_matrix: np.ndarray | None = None
@@ -669,36 +756,6 @@ def run_experiment(
         catalog.recall_at_k,
     )
     duration = round(time.perf_counter() - started, 6)
-    try:
-        package_version = importlib.metadata.version(spec.package)
-    except importlib.metadata.PackageNotFoundError:
-        package_version = "unknown"
-    framework_source_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    environment = {
-        "python_version": platform.python_version(),
-        "scikit_learn_version": sklearn.__version__,
-        "numpy_version": np.__version__,
-        "pandas_version": importlib.metadata.version("pandas"),
-        "candidate_package_version": package_version,
-        "framework_source_sha256": framework_source_hash,
-    }
-    run_fingerprint = {
-        "catalog_sha256": catalog.sha256,
-        "candidate_id": spec.candidate_id,
-        "candidate_version": spec.version,
-        "parameters": spec.parameters,
-        "feature_config_sha256": feature_config.sha256,
-        "feature_variant": feature_variant,
-        "mode": mode,
-        "seed": actual_seed,
-        "chunksize": actual_chunksize,
-        "pilot_rows": train_rows_used if mode == "pilot_train" else None,
-        "snapshot_id": manifest["snapshot_id"],
-        "environment": environment,
-    }
-    run_id = hashlib.sha256(
-        json.dumps(run_fingerprint, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()[:20]
     model_payload = pickle.dumps(
         {
             "estimator": estimator,
@@ -718,20 +775,17 @@ def run_experiment(
             f"Model artifact is {artifact_mib:.1f} MiB; limit is "
             f"{catalog.max_model_artifact_mib} MiB"
         )
-    model_path = Path(model_dir) / run_id / "model.pkl"
-    model_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_model = model_path.with_suffix(".pkl.tmp")
-    temporary_model.write_bytes(model_payload)
-    temporary_model.replace(model_path)
     model_sha256 = hashlib.sha256(model_payload).hexdigest()
     pilot_sample_hash = (
         hashlib.sha256(pilot_ids.astype("<i8", copy=False).tobytes()).hexdigest()
         if pilot_ids is not None
         else None
     )
+    reproducible_clean = reproduction["fingerprint"]["git"]["reproducible_clean"]
     report = {
-        "report_version": 1,
+        "report_version": 2,
         "run_id": run_id,
+        "experiment_id": experiment_id,
         "candidate": {
             "id": spec.candidate_id,
             "version": spec.version,
@@ -763,7 +817,7 @@ def run_experiment(
             "feature_variant": feature_variant,
             "selection_metric": "average_precision",
             "threshold_source": "validation_only",
-            "official_comparison_eligible": mode == "full_train",
+            "official_comparison_eligible": mode == "full_train" and reproducible_clean,
             "pilot_sampling": (
                 "uniform_without_replacement_by_train_position" if mode == "pilot_train" else None
             ),
@@ -789,13 +843,30 @@ def run_experiment(
         "environment": {
             **environment,
         },
+        "reproducibility": {
+            "git": reproduction["fingerprint"]["git"],
+            "reproducible_clean": reproducible_clean,
+            "source_sha256": reproduction["fingerprint"]["source_sha256"],
+        },
         "artifacts": {
-            "model_path": str(model_path),
+            "bundle_path": f"runs/{run_id}",
+            "model_file": "model.pkl",
             "model_sha256": model_sha256,
-            "report_path": str(Path(report_dir) / f"{run_id}.json"),
+            "report_file": "report.json",
+            "reproduction_file": "reproduction.json",
+            "manifest_file": "manifest.json",
         },
     }
-    report_path = Path(report_dir) / f"{run_id}.json"
-    _write_json(report_path, report)
-    update_leaderboard(report, Path(report_dir) / "leaderboard.json")
+    reproduction["reproducible_clean"] = reproducible_clean
+    bundle_path = publish_bundle(
+        artifact_root_path,
+        run_id=run_id,
+        experiment_id=experiment_id,
+        model_payload=model_payload,
+        report=report,
+        reproduction=reproduction,
+        staging_path=staging_path,
+    )
+    rebuild_leaderboard(artifact_root_path)
+    report["artifacts"]["bundle_path"] = bundle_path.relative_to(artifact_root_path).as_posix()
     return report

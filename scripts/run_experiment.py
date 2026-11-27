@@ -6,6 +6,12 @@ import argparse
 import json
 from pathlib import Path
 
+from fraudstream_ml.experiment_store import (
+    audit_artifact_store,
+    rebuild_leaderboard,
+    verify_legacy_report,
+    verify_published_run,
+)
 from fraudstream_ml.experiments import (
     candidate_catalog,
     register_baseline_artifact,
@@ -23,14 +29,41 @@ def main() -> None:
     parser.add_argument("--chunksize", type=int)
     parser.add_argument("--pilot-train-rows", type=int)
     parser.add_argument("--max-memory-mib", type=int)
-    parser.add_argument("--models-dir", type=Path, default=Path("artifacts/models"))
+    parser.add_argument("--artifacts-dir", type=Path, default=Path("artifacts/experiments"))
     parser.add_argument("--reports-dir", type=Path, default=Path("reports/experiments"))
     parser.add_argument("--list-candidates", action="store_true")
     parser.add_argument("--import-baseline", type=Path)
+    parser.add_argument("--verify-legacy-report", type=Path)
+    parser.add_argument("--verify-run")
+    parser.add_argument("--rebuild-leaderboard", action="store_true")
+    parser.add_argument("--audit-store", action="store_true")
     args = parser.parse_args()
 
     if args.list_candidates:
         print(json.dumps(candidate_catalog(), indent=2, sort_keys=True))
+        return
+    if args.verify_legacy_report:
+        print(json.dumps(verify_legacy_report(args.verify_legacy_report), indent=2, sort_keys=True))
+        return
+    if args.verify_run:
+        verified = verify_published_run(args.artifacts_dir, args.verify_run)
+        print(
+            json.dumps(
+                {
+                    "run_id": verified["manifest"]["run_id"],
+                    "experiment_id": verified["manifest"]["experiment_id"],
+                    "verified": True,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return
+    if args.rebuild_leaderboard:
+        print(json.dumps(rebuild_leaderboard(args.artifacts_dir), indent=2, sort_keys=True))
+        return
+    if args.audit_store:
+        print(json.dumps(audit_artifact_store(args.artifacts_dir), indent=2, sort_keys=True))
         return
     if args.import_baseline:
         result = register_baseline_artifact(
@@ -57,8 +90,7 @@ def main() -> None:
         chunksize=args.chunksize,
         pilot_train_rows=args.pilot_train_rows,
         max_memory_mib=args.max_memory_mib,
-        model_dir=args.models_dir,
-        report_dir=args.reports_dir,
+        artifact_root=args.artifacts_dir,
     )
     print(
         json.dumps(
@@ -69,8 +101,12 @@ def main() -> None:
                 "variant": report["selection"]["feature_variant"],
                 "validation_average_precision": report["metrics"]["average_precision"],
                 "validation_rows": report["validation"]["rows"],
-                "report": report["artifacts"]["report_path"],
-                "model": report["artifacts"]["model_path"],
+                "experiment_id": report["experiment_id"],
+                "bundle": report["artifacts"]["bundle_path"],
+                "report": str(
+                    args.artifacts_dir / report["artifacts"]["bundle_path"] / "report.json"
+                ),
+                "model": str(args.artifacts_dir / report["artifacts"]["bundle_path"] / "model.pkl"),
             },
             sort_keys=True,
         )

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import pickle
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,19 @@ import pytest
 import fraudstream_ml.experiments as experiments
 from fraudstream_ml.contracts import SOURCE_COLUMNS
 from fraudstream_ml.experiment_metrics import evaluate_scores
+from fraudstream_ml.experiment_store import (
+    REPRODUCIBILITY_FILES,
+    ArtifactIntegrityError,
+    PublicationConflict,
+    audit_artifact_store,
+    build_experiment_identity,
+    git_provenance,
+    list_incomplete_staging,
+    publish_bundle,
+    rebuild_leaderboard,
+    verify_bundle,
+    verify_legacy_report,
+)
 from fraudstream_ml.experiments import (
     MemoryBudgetRequired,
     candidate_catalog,
@@ -96,8 +111,7 @@ def test_runner_pilot_uses_train_only_and_full_validation(
         seed=17,
         pilot_train_rows=3,
         chunksize=2,
-        model_dir=tmp_path / "models",
-        report_dir=tmp_path / "reports",
+        artifact_root=tmp_path / "artifacts",
     )
 
     assert set(requested_splits) == {"train", "validation"}
@@ -109,9 +123,19 @@ def test_runner_pilot_uses_train_only_and_full_validation(
     assert report["validation"] == {"split": "validation", "complete": True, "rows": 4}
     assert report["metrics"]["rows"] == 4
     assert report["snapshot"]["snapshot_id"] == snapshot.name
-    assert Path(report["artifacts"]["model_path"]).is_file()
-    assert Path(report["artifacts"]["report_path"]).is_file()
-    assert Path(report["artifacts"]["model_path"]).parent.parent.name == "models"
+    bundle = tmp_path / "artifacts" / report["artifacts"]["bundle_path"]
+    assert (bundle / "model.pkl").is_file()
+    assert (bundle / "report.json").is_file()
+    assert (bundle / "reproduction.json").is_file()
+    assert (bundle / "manifest.json").is_file()
+    assert verify_bundle(bundle)["report"]["experiment_id"] == report["experiment_id"]
+    assert report["selection"]["official_comparison_eligible"] is False
+    assert (
+        report["reproducibility"]["reproducible_clean"]
+        is report["reproducibility"]["git"]["reproducible_clean"]
+    )
+    assert report["reproducibility"]["git"]["commit"]
+    assert set(REPRODUCIBILITY_FILES).issubset(report["reproducibility"]["source_sha256"])
 
 
 def test_full_materialized_candidate_requires_explicit_memory_budget() -> None:
@@ -149,15 +173,19 @@ def test_full_incremental_scaler_is_fit_on_train_only(
         mode="full_train",
         seed=17,
         chunksize=2,
-        model_dir=tmp_path / "models",
-        report_dir=tmp_path / "reports",
+        artifact_root=tmp_path / "artifacts",
     )
 
     assert set(requested_splits) == {"train", "validation"}
     assert "test" not in requested_splits
     assert report["training"]["rows_used"] == 4
     assert report["validation"]["complete"] is True
-    artifact = pickle.loads(Path(report["artifacts"]["model_path"]).read_bytes())
+    assert (
+        report["selection"]["official_comparison_eligible"]
+        is report["reproducibility"]["reproducible_clean"]
+    )
+    bundle = tmp_path / "artifacts" / report["artifacts"]["bundle_path"]
+    artifact = pickle.loads((bundle / "model.pkl").read_bytes())
     amount_index = artifact["feature_columns"].index("amount")
     assert artifact["scaler"].mean_[0] == pytest.approx(25.0)
     assert artifact["feature_columns"][amount_index] == "amount"
@@ -211,3 +239,240 @@ def test_existing_baseline_import_does_not_retrain(tmp_path: Path) -> None:
     assert entry["official_comparison_eligible"] is True
     assert entry["average_precision"] == 0.089
     assert json.loads(leaderboard_path.read_text(encoding="utf-8")) == leaderboard
+
+
+def test_same_experiment_creates_independent_immutable_runs(tmp_path: Path) -> None:
+    snapshot = _small_snapshot(tmp_path)
+    first = run_experiment(
+        snapshot,
+        "decision_tree",
+        mode="pilot_train",
+        seed=23,
+        pilot_train_rows=3,
+        chunksize=2,
+        artifact_root=tmp_path / "artifacts",
+    )
+    second = run_experiment(
+        snapshot,
+        "decision_tree",
+        mode="pilot_train",
+        seed=23,
+        pilot_train_rows=3,
+        chunksize=2,
+        artifact_root=tmp_path / "artifacts",
+    )
+
+    assert first["experiment_id"] == second["experiment_id"]
+    assert first["run_id"] != second["run_id"]
+    first_bundle = tmp_path / "artifacts" / first["artifacts"]["bundle_path"]
+    second_bundle = tmp_path / "artifacts" / second["artifacts"]["bundle_path"]
+    assert (first_bundle / "model.pkl").read_bytes() == (second_bundle / "model.pkl").read_bytes()
+    leaderboard = json.loads((tmp_path / "artifacts" / "leaderboard.json").read_text())
+    assert len(leaderboard["runs"]) == 2
+    assert all(not row["official_comparison_eligible"] for row in leaderboard["runs"])
+    rebuilt = rebuild_leaderboard(tmp_path / "artifacts")
+    assert {row["run_id"] for row in rebuilt["runs"]} == {
+        first["run_id"],
+        second["run_id"],
+    }
+
+
+def _minimal_reproduction(tmp_path: Path) -> tuple[str, dict[str, object]]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "code.py").write_text("v1", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("lock-v1", encoding="utf-8")
+    experiment_id, reproduction = build_experiment_identity(
+        {
+            "candidate": "unit",
+            "snapshot": {"snapshot_id": "snapshot-unit"},
+            "features": {"config_sha256": "feature-hash"},
+        },
+        repo_root=tmp_path,
+        source_paths=("code.py", "uv.lock"),
+    )
+    reproduction["run_id"] = "a" * 32
+    return experiment_id, reproduction
+
+
+def _publish_minimal_bundle(root: Path, *, run_id: str = "a" * 32) -> Path:
+    experiment_id, reproduction = _minimal_reproduction(root / "identity")
+    reproduction["run_id"] = run_id
+    report = {
+        "run_id": run_id,
+        "experiment_id": experiment_id,
+        "candidate": {"id": "unit", "version": "unit_v1", "parameters": {}},
+        "snapshot": {"snapshot_id": "snapshot-unit"},
+        "selection": {
+            "feature_variant": "without_step",
+            "mode": "pilot_train",
+            "official_comparison_eligible": False,
+        },
+        "training": {"split": "train", "rows_used": 2},
+        "configuration": {
+            "feature_config_sha256": "feature-hash",
+            "seed": 1,
+            "chunksize": 1,
+        },
+        "validation": {"split": "validation", "complete": True},
+        "metrics": {
+            "rows": 1,
+            "average_precision": 0.5,
+            "recall_at_k": {"recall": 0.0},
+        },
+        "resources": {},
+        "reproducibility": {
+            "git": reproduction["fingerprint"]["git"],
+            "reproducible_clean": reproduction["fingerprint"]["git"]["reproducible_clean"],
+        },
+        "artifacts": {},
+    }
+    return publish_bundle(
+        root / "artifacts",
+        run_id=run_id,
+        experiment_id=experiment_id,
+        model_payload=b"synthetic-model",
+        report=report,
+        reproduction=reproduction,
+    )
+
+
+def test_publication_refuses_overwrite_and_verifies_model_and_report(tmp_path: Path) -> None:
+    bundle = _publish_minimal_bundle(tmp_path)
+    with pytest.raises(PublicationConflict, match="already published"):
+        _publish_minimal_bundle(tmp_path)
+
+    model = bundle / "model.pkl"
+    model.write_bytes(b"tampered-model")
+    with pytest.raises(ArtifactIntegrityError, match="model.pkl"):
+        verify_bundle(bundle)
+    model.write_bytes(b"synthetic-model")
+    report_path = bundle / "report.json"
+    report_path.write_text("{}", encoding="utf-8")
+    with pytest.raises(ArtifactIntegrityError, match="report.json"):
+        verify_bundle(bundle)
+    rebuilt = rebuild_leaderboard(tmp_path / "artifacts")
+    assert rebuilt["runs"] == []
+    assert rebuilt["invalid_runs"][0]["run_id"] == "a" * 32
+
+
+def test_interrupted_staging_is_detectable_and_not_leaderboarded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fraudstream_ml.experiment_store as store
+
+    original_verify = store.verify_bundle
+
+    def fail_validation(path: str | Path):
+        if Path(path).parent.name == ".staging":
+            raise ArtifactIntegrityError("synthetic interruption before publication")
+        return original_verify(path)
+
+    monkeypatch.setattr(store, "verify_bundle", fail_validation)
+    with pytest.raises(ArtifactIntegrityError, match="synthetic interruption"):
+        _publish_minimal_bundle(tmp_path)
+
+    artifacts = tmp_path / "artifacts"
+    assert list_incomplete_staging(artifacts)
+    leaderboard = rebuild_leaderboard(artifacts)
+    assert leaderboard["runs"] == []
+    assert leaderboard["incomplete_staging"]
+
+
+def test_interrupted_training_leaves_a_running_attempt_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = _small_snapshot(tmp_path)
+
+    def stop_before_fit(*args: object, **kwargs: object):
+        raise KeyboardInterrupt("synthetic interruption")
+
+    monkeypatch.setattr(experiments, "_sample_train_positions", stop_before_fit)
+    artifacts = tmp_path / "artifacts"
+    with pytest.raises(KeyboardInterrupt):
+        run_experiment(
+            snapshot,
+            "decision_tree",
+            mode="pilot_train",
+            seed=31,
+            pilot_train_rows=3,
+            artifact_root=artifacts,
+        )
+
+    audit = audit_artifact_store(artifacts)
+    assert audit["valid_published_runs"] == []
+    assert len(audit["incomplete_staging"]) == 1
+    assert audit["incomplete_staging"][0]["status"] == "failed"
+
+
+def test_publication_lock_rejects_concurrent_writer(tmp_path: Path) -> None:
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / ".publish.lock").mkdir()
+    with pytest.raises(PublicationConflict, match="lock already exists"):
+        _publish_minimal_bundle(tmp_path)
+
+
+def test_auxiliary_code_and_lock_changes_change_experiment_identity(tmp_path: Path) -> None:
+    (tmp_path / "features.py").write_text("feature-v1", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("lock-v1", encoding="utf-8")
+    inputs = {"candidate": "unit", "snapshot_id": "snapshot-unit"}
+    paths = ("features.py", "uv.lock")
+    first, _ = build_experiment_identity(inputs, repo_root=tmp_path, source_paths=paths)
+
+    (tmp_path / "features.py").write_text("feature-v2", encoding="utf-8")
+    changed_code, _ = build_experiment_identity(inputs, repo_root=tmp_path, source_paths=paths)
+    (tmp_path / "features.py").write_text("feature-v1", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("lock-v2", encoding="utf-8")
+    changed_lock, _ = build_experiment_identity(inputs, repo_root=tmp_path, source_paths=paths)
+
+    assert len(first) == 64
+    assert changed_code != first
+    assert changed_lock != first
+
+
+def test_dirty_git_state_is_never_marked_reproducible_clean(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Unit Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "unit@example.invalid"],
+        check=True,
+    )
+    tracked = tmp_path / "code.py"
+    tracked.write_text("committed", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "code.py"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-q", "-m", "fixture"], check=True)
+    tracked.write_text("dirty secret-like content", encoding="utf-8")
+
+    provenance = git_provenance(tmp_path)
+
+    assert provenance["available"] is True
+    assert provenance["dirty"] is True
+    assert provenance["reproducible_clean"] is False
+    assert len(provenance["dirty_sha256"]) == 64
+    assert "dirty secret-like content" not in str(provenance)
+
+
+def test_legacy_report_verifies_without_promotion(tmp_path: Path) -> None:
+    model = tmp_path / "legacy.pkl"
+    model.write_bytes(b"legacy-model")
+    report = tmp_path / "legacy.json"
+    report.write_text(
+        json.dumps(
+            {
+                "run_id": "old-run-id",
+                "artifacts": {
+                    "model_path": str(model),
+                    "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = verify_legacy_report(report)
+
+    assert result["verified"] is True
+    assert result["legacy"] is True
+    assert result["promoted"] is False

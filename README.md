@@ -411,19 +411,43 @@ ejecuciones `full_train` incrementales usan bloques; los estimadores materializa
 El límite es una estimación, no un hard limit del sistema operativo; los reportes conservan RSS
 máximo medido y duración para ajustar presupuestos futuros.
 
-Los modelos serializados van a `artifacts/models/`; los reportes y `leaderboard.json` a
-`reports/experiments/`. Ambas rutas están excluidas de Git. El leaderboard compara dentro de grupos
-con el mismo snapshot, configuración/variante, modo, filas de train, semilla y tamaño de bloque; los
-pilots y los entrenamientos completos quedan separados. Los reportes registran además
-hiperparámetros y duración.
+La identidad ahora tiene dos niveles. `experiment_id` es el SHA-256 completo de la configuración,
+snapshot, variante, parámetros, semilla, protocolo, hashes de los módulos de ejecución y `uv.lock`,
+versiones del entorno y procedencia Git. `run_id` es un UUID distinto para cada intento, incluso si
+se repite el mismo experimento. La huella conserva commit y estado del árbol; un árbol dirty queda
+marcado como no reproducible limpio e incluye solo un hash del cambio local, nunca sus contenidos ni
+rutas personales.
 
-Lista candidatos e importa el baseline existente sin reentrenarlo:
+Cada run moderno se prepara en un directorio único bajo `artifacts/experiments/.staging/`, con
+`attempt.json` creado antes de empezar el ajuste. Después guarda `model.pkl`, `report.json`,
+`reproduction.json` y `manifest.json`, verifica sus hashes y publica el directorio completo mediante
+un rename atómico en `artifacts/experiments/runs/<run_id>/`. Si el proceso se interrumpe, el staging
+queda visible y no aparece como ejecución publicada. Una colisión o un lock existente causa error;
+no se reemplaza un bundle publicado. El filesystem no impide que alguien altere manualmente también
+el manifiesto, por lo que `--verify-run` debe usarse para comprobar los archivos antes de consumo.
+`--audit-store` muestra runs publicados inválidos, staging no publicado y locks. Si el proceso termina
+de forma abrupta mientras mantiene el lock, el lock queda presente y bloquea nuevas publicaciones;
+se inspecciona primero con esa orden y no se elimina automáticamente.
+
+`artifacts/experiments/leaderboard.json` es un índice derivado de bundles publicados y verificados.
+Se puede regenerar; los runs inválidos se enumeran y se excluyen. Pilotos y entrenamientos completos
+permanecen separados y solo `full_train` puede ser elegible para comparación oficial. El leaderboard
+histórico de `reports/experiments/` y los artefactos anteriores permanecen legacy; verificar un
+reporte legacy no lo promueve a run moderno.
+
+Lista candidatos, verifica el artefacto legacy del piloto y reconstruye el leaderboard moderno:
 
 ```bash
 uv run python scripts/run_experiment.py --list-candidates
 uv run python scripts/run_experiment.py \
-  --import-baseline reports/baseline_model.json
+  --verify-legacy-report reports/experiments/ee89a7752f55bb536ccd.json
+uv run python scripts/run_experiment.py --rebuild-leaderboard
+uv run python scripts/run_experiment.py --audit-store
 ```
+
+El verificador legacy comprueba el SHA-256 del modelo contra el reporte y no escribe ni migra esos
+archivos. La opción explícita `--import-baseline` sigue registrando el baseline antiguo en el índice
+legacy indicado por `--reports-dir`; no lo añade al leaderboard moderno.
 
 Ejecuta un piloto pequeño con validation completa:
 
@@ -431,7 +455,15 @@ Ejecuta un piloto pequeño con validation completa:
 uv run python scripts/run_experiment.py \
   data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
   --candidate decision_tree --variant without_step --mode pilot_train \
-  --pilot-train-rows 50000 --seed 42 --chunksize 10000
+  --pilot-train-rows 50000 --seed 42 --chunksize 10000 \
+  --artifacts-dir artifacts/experiments
+```
+
+Verifica un run publicado sin cargarlo en memoria como modelo:
+
+```bash
+uv run python scripts/run_experiment.py \
+  --verify-run <run_id> --artifacts-dir artifacts/experiments
 ```
 
 Una ejecución completa materializada exige definir explícitamente un presupuesto después de comprobar
@@ -441,7 +473,8 @@ la RAM disponible. Por ejemplo, si el límite aprobado localmente es 4096 MiB:
 uv run python scripts/run_experiment.py \
   data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
   --candidate extra_trees --variant without_step --mode full_train \
-  --max-memory-mib 4096 --seed 42 --chunksize 50000
+  --max-memory-mib 4096 --seed 42 --chunksize 50000 \
+  --artifacts-dir artifacts/experiments
 ```
 
 SGD también puede ejecutarse completo por bloques, pero sigue siendo una orden explícita:
@@ -450,5 +483,5 @@ SGD también puede ejecutarse completo por bloques, pero sigue siendo una orden 
 uv run python scripts/run_experiment.py \
   data/snapshots/16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b \
   --candidate sgd_logistic --variant without_step --mode full_train \
-  --seed 42 --chunksize 50000
+  --seed 42 --chunksize 50000 --artifacts-dir artifacts/experiments
 ```
