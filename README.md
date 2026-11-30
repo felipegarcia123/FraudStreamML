@@ -564,3 +564,44 @@ uv run python scripts/run_experiment.py \
   --candidate sgd_logistic --variant without_step --mode full_train \
   --seed 42 --chunksize 50000 --artifacts-dir artifacts/experiments
 ```
+
+## PostgreSQL Prediction Store
+
+La migración aditiva `V003__prediction_store.sql` crea `prediction_batches` y
+`transaction_predictions`; no altera las tablas del warehouse. Cada predicción conserva la identidad
+exacta `(source_sha256, source_record_number)` y tiene una FK hacia `transactions`. Para que esa
+relación sea verificable, el `record_id` del CSV de scoring debe tener el formato
+`<source_sha256>:<source_record_number>`, con ordinal basado en uno. El importador rechaza IDs
+genéricos y no intenta inferir su relación por el orden de filas.
+
+La clave idempotente es `(batch_id, source_sha256, source_record_number)`. Un reintento idéntico se
+reutiliza; si el mismo lote intenta asociar score, umbral, flag o procedencia diferentes, la
+transacción completa falla. Un lote distinto se conserva como otra ejecución de scoring. El almacén
+solo importa batches publicados que pasan `verify_batch`, coinciden con la selección congelada y
+además pasan la verificación de selección y bundle; no carga el modelo ni vuelve a calcular scores.
+Las filas se leen en chunks y las señales de labels/policy no forman parte del contrato de importación.
+
+Para pruebas de integración, configura explícitamente `FRAUDSTREAM_TEST_DATABASE_URL` con una base
+local descartable. La suite crea y elimina un esquema con nombre aleatorio dentro de esa base; nunca
+usa `DATABASE_URL`. El CLI de esta etapa solo acepta `FRAUDSTREAM_TEST_DATABASE_URL` por diseño.
+Las pruebas crean sus tablas mediante el migrador dentro del esquema de prueba y no ejecutan
+migraciones productivas.
+
+```bash
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run pytest -m integration
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run python scripts/store_predictions.py migrate-integration
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run python scripts/store_predictions.py persist \
+  artifacts/batches "$BATCH_ID" --chunksize 1000
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run python scripts/store_predictions.py audit \
+  --transaction "$SOURCE_SHA256:$SOURCE_RECORD_NUMBER"
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run python scripts/store_predictions.py audit \
+  --batch-id "$BATCH_ID"
+FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run python scripts/store_predictions.py audit \
+  --model-run-id 56f895ec207e4e1fbea55695c43a18c0 \
+  --selection-id eb06b98a2b8faaff513a7b17e6f8c8432fdb4ee57e4036c1f73e2b1163dd58f9
+```
+
+`persist` no aplica migraciones automáticamente. En esta etapa se limita de forma intencional a la
+base de integración; no configura conexión de producción. Un score no representa una probabilidad
+calibrada. La unicidad impide duplicar una fila dentro del mismo batch y permite conservar batches
+separados como eventos auditables.

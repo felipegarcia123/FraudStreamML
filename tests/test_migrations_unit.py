@@ -1,6 +1,9 @@
 from pathlib import Path
 
-from fraudstream_ml.migrations import discover_migrations, migration_checksum
+from fraudstream_ml.migrations import (
+    discover_migrations,
+    migration_checksum,
+)
 
 
 def test_discover_migrations_returns_version_order(tmp_path: Path) -> None:
@@ -22,3 +25,15 @@ def test_migration_checksum_hashes_exact_file_bytes(tmp_path: Path) -> None:
     assert migration_checksum(migration) == (
         "b4e0497804e46e0a0b0b8c31975b062152d551bac49c3c2e80932567b4085dcd"
     )
+
+
+def test_prediction_store_migration_is_additive_and_references_transactions() -> None:
+    migrations = discover_migrations()
+    migration = next(path for path in migrations if path.name == "V003__prediction_store.sql")
+    sql = migration.read_text(encoding="utf-8").upper()
+
+    assert "CREATE TABLE PREDICTION_BATCHES" in sql
+    assert "CREATE TABLE TRANSACTION_PREDICTIONS" in sql
+    assert "REFERENCES TRANSACTIONS (SOURCE_SHA256, SOURCE_RECORD_NUMBER)" in sql
+    assert "REFERENCES PREDICTION_BATCHES" in sql
+    assert not any(statement in sql for statement in ("DROP TABLE", "TRUNCATE", "DELETE FROM"))

@@ -12,6 +12,7 @@ from psycopg import sql  # noqa: E402
 from psycopg.conninfo import make_conninfo  # noqa: E402
 
 from fraudstream_ml.migrations import DEFAULT_MIGRATIONS_DIR, apply_migrations  # noqa: E402
+from fraudstream_ml.prediction_store import validate_local_integration_conninfo  # noqa: E402
 
 
 @pytest.fixture
@@ -19,6 +20,7 @@ def isolated_database_schema():
     base_conninfo = os.getenv("FRAUDSTREAM_TEST_DATABASE_URL")
     if not base_conninfo:
         pytest.skip("set FRAUDSTREAM_TEST_DATABASE_URL to a disposable local PostgreSQL database")
+    validate_local_integration_conninfo(base_conninfo)
 
     schema_name = f"test_{uuid4().hex}"
     with psycopg.connect(base_conninfo, autocommit=True) as admin_connection:
