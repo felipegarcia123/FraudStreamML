@@ -1,0 +1,94 @@
+name: fraudstreamml-ml
+
+x-experiments-mount: &experiments-mount
+  type: bind
+  source: ./artifacts/experiments
+  target: /app/artifacts/experiments
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-selections-mount: &selections-mount
+  type: bind
+  source: ./artifacts/selections
+  target: /app/artifacts/selections
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-ml-app: &ml-app
+  image: fraudstreamml-ml:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  working_dir: /app
+  user: "10001:10001"
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=128m
+  mem_limit: 2g
+  cpus: 2.0
+  restart: "no"
+  networks:
+    - existing-postgres
+
+services:
+  api:
+    <<: *ml-app
+    container_name: fraudstreamml-ml-api
+    command:
+      - uvicorn
+      - fraudstream_ml.api:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "1"
+    environment:
+      FRAUDSTREAM_SELECTION_ID: eb06b98a2b8faaff513a7b17e6f8c8432fdb4ee57e4036c1f73e2b1163dd58f9
+    ports:
+      - "127.0.0.1:${FRAUDSTREAM_API_PORT:-18000}:8000"
+    volumes:
+      - *experiments-mount
+      - *selections-mount
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+  pipeline:
+    <<: *ml-app
+    profiles: [tools]
+    entrypoint: [python]
+    environment:
+      FRAUDSTREAM_SELECTION_ID: eb06b98a2b8faaff513a7b17e6f8c8432fdb4ee57e4036c1f73e2b1163dd58f9
+      FRAUDSTREAM_TEST_DATABASE_URL: ${FRAUDSTREAM_TEST_DATABASE_URL:?Set the isolated integration database URL in .env}
+      FRAUDSTREAM_DOCKER_TEST_DATABASE: "1"
+      FRAUDSTREAM_SMOKE_API_URL: http://api:8000
+    volumes:
+      - *experiments-mount
+      - *selections-mount
+      - type: bind
+        source: ./data/snapshots
+        target: /app/data/snapshots
+        read_only: true
+        bind:
+          create_host_path: false
+      - ml_runtime:/app/runtime
+
+volumes:
+  ml_runtime:
+    name: fraudstreamml_ml_runtime
+
+networks:
+  existing-postgres:
+    external: true
+    name: fraudstreamml_default

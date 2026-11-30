@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
 from fraudstream_ml.migrations import apply_migrations
 from fraudstream_ml.prediction_store import (
     PredictionStoreError,
@@ -51,7 +53,20 @@ def _test_database_url() -> str:
         raise PredictionStoreError(
             "Set FRAUDSTREAM_TEST_DATABASE_URL to an isolated integration database"
         )
+    docker_network = os.environ.get("FRAUDSTREAM_DOCKER_TEST_DATABASE") == "1"
     validate_local_integration_conninfo(connection_string)
+    if docker_network:
+        fields = conninfo_to_dict(connection_string)
+        if fields.get("host") not in {"127.0.0.1", "localhost", "::1"}:
+            raise PredictionStoreError("Docker database routing requires the configured local URL")
+        if fields.get("port") != "54329":
+            raise PredictionStoreError(
+                "Docker database routing requires the configured local test port"
+            )
+        fields["host"] = "postgres"
+        fields["port"] = "5432"
+        connection_string = make_conninfo(**fields)
+        validate_local_integration_conninfo(connection_string, allow_docker_network=True)
     return connection_string
 
 

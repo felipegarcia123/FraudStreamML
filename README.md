@@ -605,3 +605,93 @@ FRAUDSTREAM_TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run python scripts/store_p
 base de integración; no configura conexión de producción. Un score no representa una probabilidad
 calibrada. La unicidad impide duplicar una fila dentro del mismo batch y permite conservar batches
 separados como eventos auditables.
+
+## Docker local de inferencia y monitoreo
+
+`Dockerfile` construye una imagen de Python 3.12.16 con dependencias fijadas por `uv.lock`, sin las
+dependencias de desarrollo y con usuario no root. La imagen se comparte entre `api` y `pipeline`.
+Los directorios de runs y selections se montan de solo lectura: la imagen no copia ni duplica los
+modelos. `.dockerignore` excluye datasets, reportes, artefactos, secretos, tests y entornos locales
+del contexto de build.
+
+`compose.ml.yaml` es independiente del Compose que administra PostgreSQL. Declara solo la API y el
+servicio de herramientas, usa la red externa ya existente `fraudstreamml_default` y no declara el
+servicio PostgreSQL ni su volumen. La API se publica solo en loopback en el puerto 18000 por defecto;
+usa un worker y tiene límites de 2 GiB RAM y 2 CPU. El servicio `pipeline` comparte la imagen, monta
+el modelo y snapshots en modo lectura, escribe outputs en el volumen `fraudstreamml_ml_runtime` y
+recibe únicamente la URL de integración. Dentro de Docker, el cliente traduce la URL local validada
+a `postgres:5432` en esa red; exige una base cuyo nombre identifique `test` o `integration`.
+
+Antes de arrancar, `.env` debe tener `FRAUDSTREAM_TEST_DATABASE_URL` apuntando a una base separada.
+`.env.example` usa `fraudstreamml_integration_test`; no copies el URL de `DATABASE_URL` sobre esa
+variable. Los artefactos seleccionados deben existir en `artifacts/experiments` y
+`artifacts/selections` en el host.
+
+Construye la imagen y arranca solo la API:
+
+```bash
+docker compose --env-file .env -f compose.ml.yaml build api
+docker compose --env-file .env -f compose.ml.yaml up -d --no-deps api
+docker compose --env-file .env -f compose.ml.yaml ps
+curl --fail http://127.0.0.1:18000/health
+curl --fail http://127.0.0.1:18000/ready
+curl --fail http://127.0.0.1:18000/v1/score \
+  -H 'content-type: application/json' \
+  -d '{"type":"TRANSFER","amount":150000.0}'
+```
+
+Ejecuta la prueba end-to-end sintética mientras la API está lista:
+
+```bash
+docker compose --env-file .env -f compose.ml.yaml run --rm pipeline scripts/docker_smoke.py
+```
+
+El smoke crea cinco filas PaySim sintéticas con steps 1–5, construye un snapshot temporal, referencia
+de drift usando solo train, genera un batch, compara un score HTTP con batch, produce y verifica un
+reporte de drift, y persiste/audita las cinco predicciones en un esquema UUID temporal dentro de la
+base de integración. Al terminar, elimina únicamente ese esquema. No utiliza el snapshot PaySim real,
+test, ni las tablas de `fraudstream`.
+
+Para usar las herramientas con archivos propios, móntalos explícitamente en modo lectura y guarda
+los resultados en el volumen runtime. Por ejemplo, para construir una referencia desde un snapshot
+existente:
+
+```bash
+: "${SNAPSHOT_PATH:?set SNAPSHOT_PATH to a mounted snapshot directory}"
+docker compose --env-file .env -f compose.ml.yaml run --rm pipeline \
+  scripts/monitor_drift.py build-reference \
+  "$SNAPSHOT_PATH" /app/runtime/drift-reference
+```
+
+Batch scoring, monitor y Prediction Store se ejecutan con la misma imagen:
+
+```bash
+: "${INPUT_DIRECTORY:?set INPUT_DIRECTORY to a host directory containing the CSV}"
+: "${INPUT_CSV:?set INPUT_CSV to the CSV filename inside INPUT_DIRECTORY}"
+: "${BATCH_ID:?set BATCH_ID to the published batch identifier}"
+: "${REFERENCE_ID:?set REFERENCE_ID to the published reference identifier}"
+docker compose --env-file .env -f compose.ml.yaml run --rm \
+  -v "$INPUT_DIRECTORY:/app/input:ro" pipeline \
+  scripts/run_batch_scoring.py run "/app/input/$INPUT_CSV" /app/runtime/batches
+
+docker compose --env-file .env -f compose.ml.yaml run --rm pipeline \
+  scripts/monitor_drift.py monitor \
+  /app/runtime/batches "$BATCH_ID" \
+  /app/runtime/drift-reference "$REFERENCE_ID" \
+  /app/runtime/drift-reports
+
+docker compose --env-file .env -f compose.ml.yaml run --rm pipeline \
+  scripts/store_predictions.py persist /app/runtime/batches "$BATCH_ID"
+```
+
+La entrada batch debe usar `record_id=<source_sha256>:<source_record_number>` y las transacciones
+deben existir en la base de integración para que la FK las valide. `pipeline` no recibe
+`DATABASE_URL`. Para detener solo la API creada por este Compose:
+
+```bash
+docker compose --env-file .env -f compose.ml.yaml stop api
+```
+
+No hay un servicio PostgreSQL en `compose.ml.yaml`; `stop api` no detiene el contenedor
+`fraudstreamml-postgres-1`. Los outputs manuales permanecen en el volumen runtime, y los artefactos
+del modelo permanecen en los mounts host de solo lectura.

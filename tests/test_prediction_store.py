@@ -8,6 +8,7 @@ import pytest
 
 import fraudstream_ml.batch_scoring as batch_scoring
 import fraudstream_ml.prediction_store as store
+import fraudstream_ml.prediction_store_cli as store_cli
 import fraudstream_ml.serving as serving
 from fraudstream_ml.batch_scoring import OUTPUT_COLUMNS
 from fraudstream_ml.experiment_store import ArtifactIntegrityError
@@ -160,6 +161,29 @@ def test_integration_connection_must_be_local_and_explicitly_test_named() -> Non
         store.validate_local_integration_conninfo("dbname=fraudstream host=localhost")
     with pytest.raises(store.PredictionStoreError, match="must be local"):
         store.validate_local_integration_conninfo("dbname=fraudstream_test host=db.example.com")
+    with pytest.raises(store.PredictionStoreError, match="explicit network guard"):
+        store.validate_local_integration_conninfo("dbname=fraudstream_test host=postgres port=5432")
+    store.validate_local_integration_conninfo(
+        "dbname=fraudstream_test host=postgres port=5432",
+        allow_docker_network=True,
+    )
+
+
+def test_cli_routes_only_the_isolated_test_database_to_compose_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from psycopg.conninfo import conninfo_to_dict
+
+    monkeypatch.setenv(
+        "FRAUDSTREAM_TEST_DATABASE_URL",
+        "postgresql://fraudstream:synthetic-pass@127.0.0.1:54329/fraudstreamml_integration_test",
+    )
+    monkeypatch.setenv("FRAUDSTREAM_DOCKER_TEST_DATABASE", "1")
+    routed = conninfo_to_dict(store_cli._test_database_url())
+    assert routed["host"] == "postgres"
+    assert routed["port"] == "5432"
+    assert routed["dbname"] == "fraudstreamml_integration_test"
+    assert routed["user"] == "fraudstream"
 
 
 def test_batch_root_symlink_is_rejected(tmp_path: Path) -> None:
