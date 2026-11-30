@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: fraudstreamml_integration_test
+          POSTGRES_USER: fraudstream
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U fraudstream -d fraudstreamml_integration_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      FRAUDSTREAM_TEST_DATABASE_URL: postgresql://fraudstream:ci-only-password@127.0.0.1:54329/fraudstreamml_integration_test
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.6"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Check formatting and lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Check lockfile
+        run: uv lock --check
+
+      - name: Validate Compose files
+        run: |
+          docker compose --env-file .env.example -f compose.yaml config --quiet
+          docker compose --env-file .env.example -f compose.ml.yaml config --quiet
+
+      - name: Run unit tests
+        run: uv run pytest -m "not integration"
+
+      - name: Run PostgreSQL integration tests
+        run: uv run pytest -m integration

@@ -695,3 +695,76 @@ docker compose --env-file .env -f compose.ml.yaml stop api
 No hay un servicio PostgreSQL en `compose.ml.yaml`; `stop api` no detiene el contenedor
 `fraudstreamml-postgres-1`. Los outputs manuales permanecen en el volumen runtime, y los artefactos
 del modelo permanecen en los mounts host de solo lectura.
+
+## CI y scheduler local
+
+`.github/workflows/ci.yml` ejecuta lint, formato, verificación de `uv.lock`, pruebas unitarias y
+pruebas PostgreSQL en push y pull request. Las pruebas de integración usan un servicio PostgreSQL
+17 efímero de GitHub Actions con `fraudstreamml_integration_test` y credenciales exclusivas del job;
+no leen `.env`, el modelo local, ni requieren secretos. El workflow valida ambos archivos Compose y
+no despliega ni entrena.
+
+El scheduler es un proceso local, sin servicio externo. Revisa cada hora
+`runtime/scheduler/inbox/` y acepta archivos cuyo nombre termine en `.synthetic.csv`. Para evitar
+leer una escritura parcial, genera el CSV con otro nombre y renómbralo al nombre final cuando esté
+completo. El CSV debe cumplir el contrato batch `record_id,type,amount`; cada `record_id` debe tener
+la forma `<snapshot_sha256>:<source_record_number>` y referirse a una transacción sintética ya
+registrada en `fraudstreamml_integration_test`. Labels y señales de política no forman parte del
+contrato de scoring. El scheduler solo acepta `FRAUDSTREAM_TEST_DATABASE_URL`, que debe apuntar a una
+base local identificada como test o integration; nunca utiliza `DATABASE_URL`.
+
+Antes de iniciarlo, configura la URL de integración en `.env` y carga sus variables en el shell:
+
+```bash
+set -a
+source .env
+set +a
+```
+
+Inicializa las tablas una vez en la base de integración. El comando rechaza destinos fuera de una
+base local `test` o `integration`; no usa `DATABASE_URL`:
+
+```bash
+uv run python scripts/store_predictions.py migrate-integration
+```
+
+Genera o identifica una referencia de monitoring construida exclusivamente desde el split train y
+copia su ID de la salida:
+
+```bash
+: "${SNAPSHOT_PATH:?set SNAPSHOT_PATH to a local snapshot directory}"
+uv run python scripts/monitor_drift.py build-reference \
+  "$SNAPSHOT_PATH" runtime/drift-reference
+```
+
+Inicia el polling horario; el monitoreo de todos los batches publicados se ejecuta cada 24 horas.
+State y eventos van bajo `runtime/`, que está ignorado por Git:
+
+```bash
+: "${REFERENCE_ID:?copy the reference_id from build-reference output}"
+uv run python scripts/run_scheduler.py \
+  --inbox runtime/scheduler/inbox \
+  --batch-root runtime/batches \
+  --reference-root runtime/drift-reference \
+  --reference-id "$REFERENCE_ID" \
+  --report-root runtime/drift-reports \
+  --state-path runtime/scheduler/state.json \
+  --events-path runtime/scheduler/events.jsonl
+```
+
+Para una ejecución manual inmediata usa los mismos argumentos y agrega `--once`. El scheduler mantiene
+un lock de proceso, guarda su estado con reemplazo atómico y registra solo hashes, identificadores,
+conteos, estados y tipos de error; no registra filas de transacciones ni mensajes de excepción que
+pudieran contener datos. Batch scoring, persistencia y reportes de monitoring reutilizan las
+identidades idempotentes e inmutables existentes. Detén el modo continuo con `Ctrl-C`.
+
+Prueba el flujo programado con el modelo congelado y cinco filas sintéticas. El smoke crea y elimina
+un esquema UUID temporal en la base de integración, comprueba la segunda ejecución idempotente y no
+usa el snapshot PaySim, test ni `fraudstream`:
+
+```bash
+uv run python scripts/scheduler_smoke.py
+```
+
+El smoke requiere que los artefactos locales de la selección congelada estén disponibles. No es un
+paso de CI porque estos artefactos se mantienen fuera del repositorio.

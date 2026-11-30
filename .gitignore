@@ -28,6 +28,7 @@ dist/
 
 # Serialized experiment models
 /artifacts/
+/runtime/
 
 # Generated profiling reports
 /reports/
