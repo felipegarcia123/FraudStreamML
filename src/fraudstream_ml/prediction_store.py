@@ -41,7 +41,11 @@ class PredictionConflictError(PredictionStoreError):
     """An immutable batch or prediction key already has different content."""
 
 
-def validate_local_integration_conninfo(conninfo: str) -> None:
+def validate_local_integration_conninfo(
+    conninfo: str,
+    *,
+    allow_docker_network: bool = False,
+) -> None:
     """Fail closed unless a connection points to a clearly named local test database."""
     try:
         fields = conninfo_to_dict(conninfo)
@@ -51,12 +55,19 @@ def validate_local_integration_conninfo(conninfo: str) -> None:
         ) from error
     database = fields.get("dbname", "")
     host = fields.get("host", "")
+    port = fields.get("port", "")
     local_hosts = {"", "localhost", "127.0.0.1", "::1"}
     if not re.search(r"(^|[_-])(test|testing|integration)([_-]|$)", database, re.IGNORECASE):
         raise PredictionStoreError(
             "Integration database name must explicitly contain test or integration"
         )
-    if host not in local_hosts:
+    if host in local_hosts:
+        return
+    if allow_docker_network and host == "postgres" and port == "5432":
+        return
+    if host == "postgres":
+        raise PredictionStoreError("Compose PostgreSQL access requires its explicit network guard")
+    else:
         raise PredictionStoreError("Prediction Store integration database must be local")
 
 
